@@ -224,10 +224,15 @@ watch(sourceMode, (mode) => {
 }, { immediate: true });
 // Why speaking cannot happen with the current choices, if it cannot. Linux has no way to
 // leave our own playback out of a monitor source, so system audio would hear itself.
+const speakNever = computed(() => PROTOCOLS[settings.protocol].speaks === "none");
 const speakBlocked = computed(() => {
   if (settings.mode === "local") return "localNoSpeech" as const;
   // Two-way speaks Chinese and English, both always speakable where two-way exists.
-  if (!twoWay.value && !canSpeak(settings.protocol, settings.targetLang)) return "speakNoLang" as const;
+  if (!twoWay.value && !canSpeak(settings.protocol, settings.targetLang)) {
+    // "Can never speak" and "this target is text-only" look the same to `canSpeak` but
+    // deserve different words: only one of them is worth switching language over.
+    return speakNever.value ? ("speakNoInterface" as const) : ("speakNoLang" as const);
+  }
   if (caps.value.os === "linux" && sourceKind.value === "system") return "speakLinuxSystem" as const;
   return null;
 });
@@ -697,7 +702,7 @@ watch([lines, current], async () => {
                 @click="settings.speak = !settings.speak"
               />
             </label>
-            <p v-if="!transcribingOnly && speakBlocked && (settings.speak || settings.mode === 'local')" class="hint">{{ t(speakBlocked) }}</p>
+            <p v-if="!transcribingOnly && speakBlocked && (settings.speak || settings.mode === 'local' || speakNever)" class="hint">{{ t(speakBlocked) }}</p>
             <template v-else-if="!transcribingOnly && settings.speak">
               <!-- OpenAI and Gemini pick their own voice; there is nothing to choose. -->
               <p v-if="!voiceList" class="hint">{{ t("voiceServer") }}</p>

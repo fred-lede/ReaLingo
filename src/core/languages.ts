@@ -90,9 +90,11 @@ export const MODEL_OPENAI = "gpt-realtime-translate";
 export const MODEL_GEMINI = "gemini-3.5-live-translate-preview";
 /** Display only: the Volcengine AST endpoint takes no model name. */
 export const MODEL_VOLC = "doubao-ast-2.0";
+/** Display only: Baidu's endpoint takes no model name either; the START frame names the pair. */
+export const MODEL_BAIDU = "realtime-speech-trans";
 
 /** Who issues the key and runs the endpoint. Protocols of one vendor share both. */
-export type Vendor = "qwen" | "openai" | "gemini" | "volc";
+export type Vendor = "qwen" | "openai" | "gemini" | "volc" | "baidu";
 
 /** Qwen3 covers only these 18 languages. */
 const QWEN3_CODES = new Set(
@@ -115,6 +117,15 @@ const VOLC_CODES = new Set("zh en de fr es id ja pt ko tr ms nl ro pl cs ar th v
 const VOLC_SPEAKS = new Set("zh en de fr es id ja pt".split(" "));
 
 /**
+ * Baidu realtime speech translation: its own 45-language list, minus the ones this app's
+ * table does not carry (`km`, `ne`, `si`, `sr`, `hy`). Baidu spells several codes
+ * differently (`jp`, `kor`, `fra`, …); `baiduCode` in src-tauri/src/config.rs maps them.
+ */
+const BAIDU_CODES = new Set(
+  "zh en yue ja ko fr es th ar ru pt de it el nl pl bg da fi cs ro sv hu vi id ca he hi ms nb is fil hr lv bn af sk sw tr uk".split(" ")
+);
+
+/**
  * How the source language is set: always detected by the service, detected or named by the
  * user, or named and never detected.
  */
@@ -130,10 +141,14 @@ export interface ProtocolInfo {
   source: SourceMode;
   /** The languages it translates; absent means the whole table. */
   langs?: ReadonlySet<string>;
-  /** Which target languages it reads aloud: all of them, those the table marks, or these. */
-  speaks: "all" | "table" | ReadonlySet<string>;
+  /** Which target languages it reads aloud: all of them, those the table marks, none at all,
+   *  or these. */
+  speaks: "all" | "table" | "none" | ReadonlySet<string>;
   /** The voices to offer; null when the service chooses the voice itself. */
   voices: VoiceList | null;
+  /** Whether the user may pick the model, or it is only named. Baidu names none: the pair
+   *  in its START frame decides the work, so a model row would only repeat the API name. */
+  picksModel: boolean;
   /** A custom URL is dialled exactly as typed: the model goes in the setup message, not the URL. */
   urlAsIs: boolean;
   /** Can translate both ways between Chinese and English in one session. */
@@ -143,11 +158,14 @@ export interface ProtocolInfo {
 }
 
 export const PROTOCOLS: Record<Protocol, ProtocolInfo> = {
-  qwen35: { vendor: "qwen", source: "either", speaks: "table", voices: "qwen", langs: QWEN_CODES, urlAsIs: false, twoWay: false, hub: [] },
-  qwen38: { vendor: "qwen", source: "detected", speaks: "table", voices: "qwen", langs: QWEN_CODES, urlAsIs: false, twoWay: false, hub: [] },
-  openai: { vendor: "openai", source: "detected", langs: OPENAI_CODES, speaks: "all", voices: null, urlAsIs: false, twoWay: false, hub: [] },
-  gemini: { vendor: "gemini", source: "detected", langs: GEMINI_CODES, speaks: "all", voices: null, urlAsIs: true, twoWay: false, hub: [] },
-  volc: { vendor: "volc", source: "named", langs: VOLC_CODES, speaks: VOLC_SPEAKS, voices: "volc", urlAsIs: true, twoWay: true, hub: ["zh", "en"] },
+  qwen35: { vendor: "qwen", source: "either", langs: QWEN_CODES, speaks: "table", voices: "qwen", picksModel: true, urlAsIs: false, twoWay: false, hub: [] },
+  qwen38: { vendor: "qwen", source: "detected", langs: QWEN_CODES, speaks: "table", voices: "qwen", picksModel: true, urlAsIs: false, twoWay: false, hub: [] },
+  openai: { vendor: "openai", source: "detected", langs: OPENAI_CODES, speaks: "all", voices: null, picksModel: true, urlAsIs: false, twoWay: false, hub: [] },
+  gemini: { vendor: "gemini", source: "detected", langs: GEMINI_CODES, speaks: "all", voices: null, picksModel: true, urlAsIs: true, twoWay: false, hub: [] },
+  volc: { vendor: "volc", source: "named", langs: VOLC_CODES, speaks: VOLC_SPEAKS, voices: "volc", picksModel: true, urlAsIs: true, twoWay: true, hub: ["zh", "en"] },
+  // Its TTS comes back as mp3, which this app cannot play, so `speaks: "none"` — the
+  // read-aloud switch stays off and says why. No model to pick either.
+  baidu: { vendor: "baidu", source: "named", langs: BAIDU_CODES, speaks: "none", voices: null, picksModel: false, urlAsIs: true, twoWay: false, hub: [] },
 };
 
 /** The ASR model each protocol's payload names; "" where the API has no such field — Qwen3.8
@@ -159,6 +177,7 @@ export const ASR_MODELS: Record<Protocol, string> = {
   openai: "gpt-realtime-whisper",
   gemini: "",
   volc: "",
+  baidu: "",
 };
 
 export interface Preset {
@@ -174,6 +193,7 @@ export const PRESETS: Record<Protocol, Preset[]> = {
   openai: [{ id: MODEL_OPENAI, name: "GPT-Realtime-Translate", langs: 13 }],
   gemini: [{ id: MODEL_GEMINI, name: "Gemini 3.5 Live Translate", langs: 55 }],
   volc: [{ id: MODEL_VOLC, name: "豆包同声传译 2.0", langs: 20 }],
+  baidu: [{ id: MODEL_BAIDU, name: "百度实时语音翻译", langs: BAIDU_CODES.size }],
 };
 
 /** Short display name: the preset's own, or the raw id for a custom model. */
@@ -212,6 +232,7 @@ export function canSpeak(protocol: Protocol, code: string): boolean {
   const speaks = PROTOCOLS[protocol].speaks;
   if (speaks === "all") return true;
   if (speaks === "table") return BY_CODE.get(code)?.tts ?? false;
+  if (speaks === "none") return false;
   // A script split is spoken in its base language's voice, which is the code we send.
   return speaks.has(code) || speaks.has(TARGET_ONLY[code] ?? code);
 }

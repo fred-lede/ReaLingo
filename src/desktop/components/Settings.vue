@@ -155,6 +155,8 @@ const modelPick = computed({
 });
 
 const apiKey = computed({ get: activeKey, set: setActiveKey });
+/** Baidu's app key has no recognisable prefix, so it gets no example to imitate. */
+const keyPlaceholder = computed(() => (vendor.value === "baidu" ? "" : "sk-..."));
 
 /** The ASR model the protocol's payload names; "" where the API has none to choose. */
 const asrDefault = computed(() => ASR_MODELS[settings.protocol]);
@@ -199,6 +201,7 @@ const protocolOptions = computed(() =>
     { value: "openai", label: t("protocolOpenai") },
     { value: "gemini", label: t("protocolGemini"), note: "Google" },
     { value: "volc", label: t("protocolVolc"), note: t("vendorVolc") },
+    { value: "baidu", label: t("protocolBaidu"), note: t("vendorBaidu") },
   ].map((o) => ({ ...o, icon: VENDOR_LOGO[o.value as Protocol].src, iconMono: VENDOR_LOGO[o.value as Protocol].mono }))
 );
 const protocolPick = computed({
@@ -215,12 +218,15 @@ const keyConsole = computed(
       openai: "https://platform.openai.com/api-keys",
       gemini: "https://aistudio.google.com/apikey",
       volc: "https://console.volcengine.com/speech/new/setting/apikeys",
+      // Baidu's old-console application list is where the AppID / API Key pair lives.
+      baidu: "https://console.bce.baidu.com/ai-engine/old/#/ai/machinetranslation/app/list",
     })[vendor.value]
 );
-const KEY_LABEL = { qwen: "apiKeyGet", openai: "apiKeyGetOpenai", gemini: "apiKeyGetGemini", volc: "apiKeyGetVolc" } as const;
+const KEY_LABEL = { qwen: "apiKeyGet", openai: "apiKeyGetOpenai", gemini: "apiKeyGetGemini", volc: "apiKeyGetVolc", baidu: "apiKeyGetBaidu" } as const;
 /** Pages to switch something on by hand: Volcengine's model (and its free quota) before the key
  *  works, Model Studio's free quota (Beijing) before it applies. */
-const ACTIVATE: Partial<Record<Vendor, { url: string; label: "volcActivate" | "qwenFreeQuota" | "geminiFreeQuota" }>> = {
+const ACTIVATE: Partial<Record<Vendor, { url: string; label: "volcActivate" | "baiduActivate" | "qwenFreeQuota" | "geminiFreeQuota" }>> = {
+  baidu: { url: "https://console.bce.baidu.com/ai-engine/machinetranslation/overview/index?type=5", label: "baiduActivate" },
   gemini: { url: "https://aistudio.google.com/rate-limit", label: "geminiFreeQuota" },
   volc: { url: "https://console.volcengine.com/speech/new/setting/activate", label: "volcActivate" },
   qwen: { url: "https://bailian.console.aliyun.com/cn-beijing/costing-balance/free-quota?model=livetranslate", label: "qwenFreeQuota" },
@@ -294,7 +300,7 @@ const advancedOpen = !!settings.url;
 
       <label class="field">
         <span class="label">{{ t("apiKey") }}</span>
-        <input v-model="apiKey" type="password" placeholder="sk-..." spellcheck="false" />
+        <input v-model="apiKey" type="password" :placeholder="keyPlaceholder" spellcheck="false" />
         <small>
           {{ keyringOk ? t("apiKeyHint") : t("apiKeyPlain") }}
           <button class="link" @click.prevent="openUrl(keyConsole)">
@@ -307,7 +313,13 @@ const advancedOpen = !!settings.url;
       </label>
       </template>
 
-      <div v-if="settings.mode === 'remote'" class="field">
+      <!-- Baidu is the one vendor that needs a second credential: the AppID beside its key. -->
+      <label v-if="vendor === 'baidu'" class="field">
+        <span class="label">{{ t("appId") }}</span>
+        <input v-model.trim="settings.baiduAppId" type="text" spellcheck="false" />
+      </label>
+
+      <div v-if="settings.mode === 'remote' && PROTOCOLS[settings.protocol].picksModel" class="field">
         <span class="label">{{ t("model") }}</span>
         <Picker v-model="modelPick" :options="modelOptions" :disabled="isRunning()" />
         <input
@@ -380,9 +392,9 @@ const advancedOpen = !!settings.url;
       </label>
     </section>
 
-    <!-- Hotwords are the group's only item, so its name rides on the title line. -->
+    <!-- The field carries its own name, so the group title stays a plain heading. -->
     <section v-if="isQwen" class="group">
-      <h3>{{ t("groupTranslate") }} <span class="sub">{{ t("hotwords") }}</span></h3>
+      <h3>{{ t("groupTranslate") }}</h3>
       <Hotwords />
       <GlossaryEditor :disabled="isRunning()" :mode="settings.mode" :protocol="settings.protocol" />
     </section>
@@ -414,8 +426,6 @@ const advancedOpen = !!settings.url;
 summary { cursor: pointer; list-style-position: inside; }
 /* <details> does not hand flex layout to its content, so the body spaces itself. */
 .group-body { display: flex; flex-direction: column; gap: 14px; }
-
-.group > h3 .sub { margin-left: 6px; font-weight: 500; color: var(--ink-3); }
 
 /* Label left, control right, everything else (custom-model input, hint) under the control —
    one row per setting instead of a label line plus a full-width control line. */

@@ -26,7 +26,7 @@ import { settings, STREAM_SIZE, activeKey, setActiveKey, keyringOk, initSettings
 import { PRESETS, PROTOCOLS, langName, modelName } from "../core/languages";
 import { locale, t, tf } from "../core/i18n";
 import { convertTarget, convertTranscript } from "../core/convert";
-import { checkUpdateAtStartup } from "../core/update";
+import { check, checkUpdateAtStartup } from "../core/update";
 import { isRunning, lines, sessionLines, clearStream, current, status, errorMsg, warnMsg, fileProgress, saveAs, pollHealth, detectedLang } from "../core/stream";
 import { perms, droid, refreshPerms, askMic, openAppSettings, openNotificationSettings, openBatterySettings, pendingList, setKeepScreenOn, pickAudio } from "./perms";
 import { toast } from "./toasts";
@@ -301,7 +301,12 @@ async function askFromCenter() {
     <div v-show="page === 'home'" class="page">
       <header class="topbar">
         <button class="brand" :aria-label="t('about')" @click="drawer = 'about'">
-          <img class="mark" :src="mark" alt="ReaLingo" />
+          <span class="mark-wrap">
+            <img class="mark" :src="mark" alt="ReaLingo" />
+            <!-- Update badge: the desktop title bar shows a pill; one dot is all the phone
+                 needs, since tapping the mark opens About where the release link lives. -->
+            <span v-if="check.state === 'found'" class="upd-dot" aria-hidden="true" />
+          </span>
           <span class="brand-col">
             <strong>{{ t("appTitle") }}</strong>
             <small>{{ modelLine }}</small>
@@ -422,13 +427,18 @@ async function askFromCenter() {
           <div class="m-group">
             <button class="m-row" @click="drawer = 'model'">
               <span class="vendor-tile"><img class="vendor-logo" :class="{ 'logo-mono': VENDOR_LOGO[settings.protocol].mono }" :src="VENDOR_LOGO[settings.protocol].src" alt="" width="20" height="20"></span>
-              <span class="m-tx"><b>{{ modelName(settings.protocol, PRESETS[settings.protocol][0].id) }}</b><small class="mono">{{ settings.model }}</small></span>
+              <span class="m-tx"><b>{{ modelName(settings.protocol, PRESETS[settings.protocol][0].id) }}</b><small v-if="PROTOCOLS[settings.protocol].picksModel" class="mono">{{ settings.model }}</small></span>
               <svg class="m-chev" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="m6 4 4 4-4 4"/></svg>
             </button>
             <label class="m-field">
               <b>{{ t("apiKey") }}</b>
               <input v-model.trim="apiKey" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" :disabled="running" />
               <small>{{ keyringOk ? t("apiKeyHint") : t("apiKeyPlain") }}</small>
+            </label>
+            <!-- Baidu needs the AppID beside its key; no other vendor has a second credential. -->
+            <label v-if="PROTOCOLS[settings.protocol].vendor === 'baidu'" class="m-field">
+              <b>{{ t("appId") }}</b>
+              <input v-model.trim="settings.baiduAppId" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" :disabled="running" />
             </label>
             <!-- Rarely touched: closed until asked for, so the key field is not buried. -->
             <details class="m-more">
@@ -655,6 +665,9 @@ async function askFromCenter() {
 .topbar { flex: none; display: flex; align-items: center; gap: 8px; padding: 0 2px; }
 .brand { flex: 1; min-width: 0; display: flex; align-items: center; gap: 9px; text-align: left; padding: 2px 4px 2px 0; border-radius: 10px; }
 .brand .mark { width: 34px; height: 34px; flex: none; object-fit: contain; }
+.mark-wrap { position: relative; flex: none; display: grid; place-items: center; }
+.upd-dot { position: absolute; top: -1px; right: -3px; width: 9px; height: 9px; border-radius: 50%;
+  background: var(--danger); box-shadow: 0 0 0 2px var(--canvas); }
 .boot-error { position: absolute; inset: 0; z-index: 150; padding: 28px; display: flex; flex-direction: column; justify-content: center; gap: 16px; background: var(--canvas); }
 .boot-error small { overflow-wrap: anywhere; color: var(--ink-2); }
 .brand-col { min-width: 0; display: flex; flex-direction: column; gap: 1px; line-height: 1.2; }
