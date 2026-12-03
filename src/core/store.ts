@@ -130,6 +130,16 @@ export interface Settings {
   keepScreenOn: boolean;
   sub: SubtitleStyle;
   stream: StreamStyle;
+  /** Speaker diarization: opt-in, off by default. */
+  speakerEnabled: boolean;
+  /** "on-site" (same mic, stable) or "online" (remote audio, compressed). */
+  speakerEnvironment: "on-site" | "online";
+  /** "vad" = extract per VAD window (accurate); "turn" = per complete sentence (cheaper). */
+  speakerGranularity: "vad" | "turn";
+  /** Cosine similarity threshold for matching against the voiceprint library. */
+  speakerThreshold: number;
+  /** Directory containing the 3dspeaker embedding model files. */
+  speakerModelPath: string;
 }
 
 export const settings = reactive<Settings>({
@@ -172,6 +182,11 @@ export const settings = reactive<Settings>({
   theme: "system",
   uiLang: "system",
   keepScreenOn: true,
+  speakerEnabled: false,
+  speakerEnvironment: "on-site",
+  speakerGranularity: "vad",
+  speakerThreshold: 0.80,
+  speakerModelPath: "",
   sub: {
     mobileWidth: 88,
     show: false,

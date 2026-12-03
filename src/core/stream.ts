@@ -29,6 +29,8 @@ export interface Line extends Span {
   /** Wall-clock arrival, ms since the epoch. */
   at: number;
   parts?: SourcePart[];
+  /** Who spoke this line: "阿明" / "講者 2" / undefined when diarization is off. */
+  speaker?: string;
 }
 
 /** `stopping`: input has ended, the last sentence is still on its way. */
@@ -46,7 +48,7 @@ export const sessionLines = ref<Line[]>([]);
  * server re-sends the full confirmed text plus a tentative continuation on every frame,
  * so these are assignments, never concatenations.
  */
-export const current = reactive({ source: "", sourceStash: "", target: "", targetStash: "" });
+export const current = reactive({ source: "", sourceStash: "", target: "", targetStash: "", speaker: "" });
 /** Source language the model detected, when `sourceLang` is "auto". */
 export const detectedLang = ref("");
 export const status = ref<Status>("idle");
@@ -133,6 +135,8 @@ interface Turn {
   heard: Span;
   /** Set once the turn has a row in `lines`; the row is patched in place afterwards. */
   lineId?: number;
+  /** Who spoke this turn, when speaker diarization is on. */
+  speaker?: string;
 }
 
 const turns = new Map<string, Turn>();
@@ -204,7 +208,7 @@ function publish(t: Turn) {
   if (!t.source && !filed(t.target)) return;
   if (t.lineId === undefined) {
     t.lineId = nextId++;
-    const row: Line = { id: t.lineId, source: t.source, target: filed(t.target), at: t.at, ...rowSpan(t), parts: [...t.parts] };
+    const row: Line = { id: t.lineId, source: t.source, target: filed(t.target), at: t.at, ...rowSpan(t), parts: [...t.parts], ...(t.speaker ? { speaker: t.speaker } : {}) };
     rowsById.set(t.lineId, row);
     sessionLines.value.push(row);
     lines.value.push(row);
@@ -219,6 +223,7 @@ function publish(t: Turn) {
     row.target = filed(t.target);
     Object.assign(row, rowSpan(t));
     row.parts = [...t.parts];
+    if (t.speaker) row.speaker = t.speaker;
   }
 }
 
@@ -255,6 +260,7 @@ function syncCurrent() {
   current.source = t?.source ?? "";
   current.sourceStash = t?.sourceStash ?? "";
   current.target = settings.transcribeOnly ? "" : t?.target ?? "";
+  current.speaker = t?.speaker ?? "";
   current.targetStash = settings.transcribeOnly ? "" : t?.targetStash ?? "";
 }
 
@@ -279,6 +285,8 @@ interface RtEvent {
   atMs?: number;
   /** The ASR model the server is transcribing with, when it says. */
   asrModel?: string;
+  /** Who spoke this line, when speaker diarization is on. */
+  speaker?: string;
 }
 
 const eventsReady = listen<RtEvent>("rt://event", ({ payload: e }) => {
@@ -325,6 +333,7 @@ const eventsReady = listen<RtEvent>("rt://event", ({ payload: e }) => {
       }
       t.source = e.text;
       t.sourceStash = e.done ? "" : e.stash;
+      if (e.speaker) t.speaker = e.speaker;
       if (e.lang) detectedLang.value = e.lang;
       speaking.value = !e.done;
       if (e.done) t.sourceDone = true;
@@ -482,11 +491,13 @@ const asShown = (text: string) => convertTranscript(text, settings.transcriptSty
  */
 function shownLines(line: Line, targetLang = settings.targetLang): string[] {
   const mode = settings.sub?.mode ?? "both";
-  const source = asShown(line.source);
+  // A non-empty speaker label is prepended to the source line only; the translation carries
+  // no prefix (the label belongs to the source-language side).
+  const src = line.speaker ? `${line.speaker}：${asShown(line.source)}` : asShown(line.source);
   const target = filed(convertTarget(line.target, targetLang));
-  if (mode === "target") return target ? [target] : source ? [source] : [];
-  if (mode === "source") return source ? [source] : [];
-  return [source, target].filter(Boolean);
+  if (mode === "target") return target ? [target] : src ? [src] : [];
+  if (mode === "source") return src ? [src] : [];
+  return [src, target].filter(Boolean);
 }
 
 export function exportTxt(rows: Line[] = sessionLines.value, targetLang = settings.targetLang): string {

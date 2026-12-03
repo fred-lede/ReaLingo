@@ -189,6 +189,22 @@ pub struct Settings {
     /// Translate both ways between the two languages. Only Volc (Chinese–English) does.
     #[serde(default)]
     pub two_way: bool,
+    // ── Speaker diarization (opt-in, off by default) ─────────────────────────────────
+    /// Master switch. When false, none of the other speaker fields are read.
+    #[serde(default)]
+    pub speaker_enabled: bool,
+    /// "on-site" (same mic, stable embeddings) or "online" (remote audio, compressed).
+    #[serde(default)]
+    pub speaker_environment: String,
+    /// "vad" = extract per VAD window; "turn" = per complete sentence.
+    #[serde(default)]
+    pub speaker_granularity: String,
+    /// Cosine similarity threshold for matching against the voiceprint library (0.50–0.90).
+    #[serde(default)]
+    pub speaker_threshold: f64,
+    /// Directory containing the 3dspeaker embedding model files.
+    #[serde(default)]
+    pub speaker_model_path: String,
 }
 
 impl Settings {
@@ -770,6 +786,11 @@ mod tests {
             output: String::new(),
 
             two_way: false,
+            speaker_enabled: false,
+            speaker_environment: String::new(),
+            speaker_granularity: String::new(),
+            speaker_threshold: 0.80,
+            speaker_model_path: String::new(),
         }
     }
 

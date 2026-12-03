@@ -63,6 +63,9 @@ pub struct Event {
     /// server-side and the client cannot choose it, so this is a report, not a request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub asr_model: Option<String>,
+    /// Who spoke this line, when speaker diarization is on. Empty when off or unknown.
+    #[serde(skip_serializing_if = "String::is_empty", default)]
+    pub speaker: String,
 }
 
 /// A stretch of the input audio, ms from its start. Either end may be unknown. Flattened

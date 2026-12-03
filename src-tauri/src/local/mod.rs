@@ -3,6 +3,7 @@ mod backend_status;
 mod glossary;
 pub mod sensevoice;
 mod session;
+mod speaker;
 #[cfg(test)]
 mod sensevoice_smoke;
 #[cfg(test)]

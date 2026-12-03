@@ -1,4 +1,4 @@
-use super::{asr::SubtitleSegment, glossary::GlossaryMatcher, AsrEngine, LocalModels, LocalTranslator};
+use super::{asr::SubtitleSegment, glossary::GlossaryMatcher, AsrEngine, LocalModels, LocalTranslator, speaker::SpeakerEngine};
 use super::backend_status::BackendStatus;
 use crate::{
     config::{Settings, TranslationPace},
@@ -314,7 +314,7 @@ struct TranslationJob {
 
 enum GroupMessage {
     WindowStart,
-    Segment(SubtitleSegment, Vec<(String, String)>),
+    Segment(SubtitleSegment, Vec<(String, String)>, Option<String>),
 }
 
 struct PendingGroup {
@@ -392,6 +392,40 @@ impl LocalSession {
         let (translation_tx, translation_rx) = std::sync::mpsc::channel();
         let (group_tx, group_rx) = std::sync::mpsc::channel();
         let (asr, translator) = (models.asr.as_ref(), &mut models.translator);
+
+        // Load the speaker engine only when the feature is on and a model
+        // path was provided. The engine lives inside `LocalSession::run`
+        // (not in `LocalModels`) because it is session-scoped: each live
+        // session gets its own anonymous-speaker counter and running-mean
+        // embeddings.
+        let speaker_engine: Option<SpeakerEngine> = if settings.speaker_enabled {
+            let model_dir = if settings.speaker_model_path.is_empty() {
+                app.path()
+                    .resolve("resources/speaker", BaseDirectory::Resource)
+                    .map_err(|e| e.to_string())?
+            } else {
+                std::path::PathBuf::from(&settings.speaker_model_path)
+            };
+            let threshold = if settings.speaker_environment == "online" {
+                0.70
+            } else {
+                0.80
+            };
+            let engine = super::speaker::SpeakerEngine::load(&model_dir, threshold)
+                .map_err(|e| {
+                    let _ = app.emit(realtime::RAW_EVENT, serde_json::json!({
+                        "type": "local.speaker", "status": "error", "reason": &e,
+                    }));
+                    e
+                })?;
+            let _ = app.emit(realtime::RAW_EVENT, serde_json::json!({
+                "type": "local.speaker", "status": "ready", "dim": engine.dim(),
+            }));
+            Some(engine)
+        } else {
+            None
+        };
+
         std::thread::scope(|scope| {
             let translation_matcher = &matcher;
             let translation = if settings.transcribe_only {
@@ -403,10 +437,35 @@ impl LocalSession {
                 }))
             };
             let group_translation_tx = translation.as_ref().map(|_| translation_tx.clone());
+            // Move the speaker engine (if any) into an Arc<Mutex<_>> so both
+            // the group_loop thread and the run_asr thread can lock it.
+            let speaker_arc: Option<std::sync::Arc<std::sync::Mutex<SpeakerEngine>>> =
+                speaker_engine.map(|engine| std::sync::Arc::new(std::sync::Mutex::new(engine)));
+            let speaker_arc_group = speaker_arc.clone();
             let groups = scope.spawn(move || {
-                Self::group_loop(app, settings.translation_pace, settings.transcribe_only, &settings.source_lang, group_rx, group_translation_tx.as_ref())
+                Self::group_loop(
+                    app,
+                    settings.translation_pace,
+                    settings.transcribe_only,
+                    &settings.source_lang,
+                    group_rx,
+                    group_translation_tx.as_ref(),
+                    speaker_arc_group.as_ref(),
+                )
             });
-            let asr_result = Self::run_asr(app, settings, live_capture, &mut audio_rx, stop, asr, &matcher, &group_tx);
+            let asr_result = {
+                Self::run_asr(
+                    app,
+                    settings,
+                    live_capture,
+                    &mut audio_rx,
+                    stop,
+                    asr,
+                    &matcher,
+                    &group_tx,
+                    speaker_arc.as_ref(),
+                )
+            };
             drop(group_tx);
             let group_result = groups
                 .join()
@@ -432,6 +491,7 @@ impl LocalSession {
         asr: &dyn AsrEngine,
         matcher: &GlossaryMatcher,
         group_tx: &Sender<GroupMessage>,
+        speaker: Option<&std::sync::Arc<std::sync::Mutex<SpeakerEngine>>>,
     ) -> Result<(), String> {
         let mut segmenter = SpeechSegmenter::default();
         let vad_result = app.path().resolve("resources/ggml-silero-v5.1.2.bin", BaseDirectory::Resource)
@@ -475,6 +535,7 @@ impl LocalSession {
                         &mut committed_until_ms,
                         &mut last_source,
                         audio_rx.len(),
+                        speaker,
                     )?;
                     report_asr_backend(app, asr, &mut last_reported);
                 }
@@ -501,6 +562,7 @@ impl LocalSession {
                 &mut committed_until_ms,
                 &mut last_source,
                 audio_rx.len(),
+                speaker,
             )?;
             report_asr_backend(app, asr, &mut last_reported);
         }
@@ -514,6 +576,7 @@ impl LocalSession {
         source_lang: &str,
         messages: GroupReceiver<GroupMessage>,
         translation_tx: Option<&Sender<TranslationJob>>,
+        _speaker: Option<&std::sync::Arc<std::sync::Mutex<SpeakerEngine>>>,
     ) -> Result<(), String> {
         let mut pending_group: Option<PendingGroup> = None;
         let mut turn = 0u64;
@@ -533,7 +596,7 @@ impl LocalSession {
                         Self::flush_group(app, translation_tx, &mut pending_group)?;
                     }
                 }
-                Ok(GroupMessage::Segment(part, hints)) => {
+                Ok(GroupMessage::Segment(part, hints, speaker_label)) => {
                     if pending_group.as_ref().is_some_and(|group| group.expired(Instant::now(), pace)) {
                         Self::flush_group(app, translation_tx, &mut pending_group)?;
                     }
@@ -558,6 +621,7 @@ impl LocalSession {
                         id: group.input.clone(),
                         span: Span { start_ms: Some(start_ms as u64), end_ms: Some(end_ms as u64) },
                         done: false,
+                        speaker: speaker_label.unwrap_or_default(),
                         ..Default::default()
                     });
                     if transcribe_only || group.ready(Instant::now(), pace) {
@@ -616,6 +680,7 @@ impl LocalSession {
         committed_until_ms: &mut i64,
         last_source: &mut String,
         audio_queue_len: usize,
+        speaker: Option<&std::sync::Arc<std::sync::Mutex<SpeakerEngine>>>,
     ) -> Result<(), String> {
         group_tx.send(GroupMessage::WindowStart).map_err(|_| "Translation grouping worker stopped".to_string())?;
         let lang = asr_language(settings.source_lang.as_str());
@@ -623,6 +688,9 @@ impl LocalSession {
         let clip_after_ms = (*committed_until_ms >= 0).then_some(*committed_until_ms);
         let segments = asr.transcribe_samples(&window.samples, lang, window.offset_ms, clip_after_ms)?;
         let asr_elapsed_ms = started.elapsed().as_millis();
+        // Speaker label: computed after ASR so it only applies to windows
+        // that actually produced text. The Mutex is held briefly.
+        let speaker_label = speaker.map(|arc_mutex| arc_mutex.lock().unwrap().label(&window.samples));
         let raw_segments = segments.len();
         let tail = &window.samples[window.samples.len().saturating_sub(HOP)..];
         let tail_rms = (tail.iter().map(|sample| sample * sample).sum::<f32>()
@@ -675,7 +743,7 @@ impl LocalSession {
                 start_ms: segment.start_ms,
                 end_ms: segment.end_ms,
                 text: matched.text,
-            }, matched.hints)).map_err(|_| "Translation grouping worker stopped".to_string())?;
+            }, matched.hints, speaker_label.clone())).map_err(|_| "Translation grouping worker stopped".to_string())?;
         }
         let _ = app.emit(realtime::RAW_EVENT, serde_json::json!({
             "type": "local.asr",
