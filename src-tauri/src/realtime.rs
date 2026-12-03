@@ -66,6 +66,11 @@ pub struct Event {
     /// Who spoke this line, when speaker diarization is on. Empty when off or unknown.
     #[serde(skip_serializing_if = "String::is_empty", default)]
     pub speaker: String,
+    /// Which labelled window this line came from. The name on screen is only useful if the
+    /// audio behind it can still be reached — assigning it, or cropping it into a sample —
+    /// and that audio lives in the session's segment table under this id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker_segment: Option<u64>,
 }
 
 /// A stretch of the input audio, ms from its start. Either end may be unknown. Flattened

@@ -1,5 +1,6 @@
 use super::{asr::SubtitleSegment, glossary::GlossaryMatcher, AsrEngine, LocalModels, LocalTranslator, speaker::SpeakerEngine};
 use crate::speakers::roster::Roster;
+use crate::speakers::segments::SegmentTable;
 use super::backend_status::BackendStatus;
 use crate::{
     config::{Settings, TranslationPace},
@@ -313,6 +314,13 @@ struct TranslationJob {
     queued_at: Instant,
 }
 
+/// A window's label plus the id of the audio that produced it.
+#[derive(Clone)]
+pub struct SpeakerLabel {
+    pub name: String,
+    pub segment_id: u64,
+}
+
 /// The engine and the named library it reads, kept together so both worker threads reach
 /// one copy. The library is read-only on this path: only assigning a segment by hand writes
 /// a voice into it, because that is where the user has said who is speaking.
@@ -323,7 +331,7 @@ pub struct SpeakerCtx {
 
 enum GroupMessage {
     WindowStart,
-    Segment(SubtitleSegment, Vec<(String, String)>, Option<String>),
+    Segment(SubtitleSegment, Vec<(String, String)>, Option<SpeakerLabel>),
 }
 
 struct PendingGroup {
@@ -446,6 +454,12 @@ impl LocalSession {
             None
         };
 
+        // The segment table belongs to the app, not this session: the commands that assign
+        // a name or crop a sample are called from the webview while this thread is running,
+        // and `start_stream` has just cleared it for the new session.
+        let app_state = app.state::<crate::AppState>();
+        let segments = &app_state.speaker_segments;
+
         std::thread::scope(|scope| {
             let translation_matcher = &matcher;
             let translation = if settings.transcribe_only {
@@ -468,6 +482,7 @@ impl LocalSession {
                     group_rx,
                     group_translation_tx.as_ref(),
                     speaker_group,
+                    segments,
                 )
             });
             let asr_result = {
@@ -481,6 +496,7 @@ impl LocalSession {
                     &matcher,
                     &group_tx,
                     speaker.as_ref(),
+                    segments,
                 )
             };
             drop(group_tx);
@@ -509,6 +525,7 @@ impl LocalSession {
         matcher: &GlossaryMatcher,
         group_tx: &Sender<GroupMessage>,
         speaker: Option<&std::sync::Arc<std::sync::Mutex<SpeakerCtx>>>,
+        segment_table: &std::sync::Mutex<SegmentTable>,
     ) -> Result<(), String> {
         let mut segmenter = SpeechSegmenter::default();
         let vad_result = app.path().resolve("resources/ggml-silero-v5.1.2.bin", BaseDirectory::Resource)
@@ -553,6 +570,7 @@ impl LocalSession {
                         &mut last_source,
                         audio_rx.len(),
                         speaker,
+                        segment_table,
                     )?;
                     report_asr_backend(app, asr, &mut last_reported);
                 }
@@ -580,6 +598,7 @@ impl LocalSession {
                 &mut last_source,
                 audio_rx.len(),
                 speaker,
+                segment_table,
             )?;
             report_asr_backend(app, asr, &mut last_reported);
         }
@@ -594,6 +613,7 @@ impl LocalSession {
         messages: GroupReceiver<GroupMessage>,
         translation_tx: Option<&Sender<TranslationJob>>,
         _speaker: Option<&std::sync::Arc<std::sync::Mutex<SpeakerCtx>>>,
+        _segment_table: &std::sync::Mutex<SegmentTable>,
     ) -> Result<(), String> {
         let mut pending_group: Option<PendingGroup> = None;
         let mut turn = 0u64;
@@ -638,7 +658,8 @@ impl LocalSession {
                         id: group.input.clone(),
                         span: Span { start_ms: Some(start_ms as u64), end_ms: Some(end_ms as u64) },
                         done: false,
-                        speaker: speaker_label.unwrap_or_default(),
+                        speaker: speaker_label.as_ref().map(|l| l.name.clone()).unwrap_or_default(),
+                        speaker_segment: speaker_label.as_ref().map(|l| l.segment_id),
                         ..Default::default()
                     });
                     if transcribe_only || group.ready(Instant::now(), pace) {
@@ -698,6 +719,7 @@ impl LocalSession {
         last_source: &mut String,
         audio_queue_len: usize,
         speaker: Option<&std::sync::Arc<std::sync::Mutex<SpeakerCtx>>>,
+        segment_table: &std::sync::Mutex<SegmentTable>,
     ) -> Result<(), String> {
         group_tx.send(GroupMessage::WindowStart).map_err(|_| "Translation grouping worker stopped".to_string())?;
         let lang = asr_language(settings.source_lang.as_str());
@@ -707,12 +729,24 @@ impl LocalSession {
         let asr_elapsed_ms = started.elapsed().as_millis();
         // Speaker label: computed after ASR so it only applies to windows
         // that actually produced text. The Mutex is held briefly.
+        let window_end_ms = window.offset_ms + (window.samples.len() * 1000 / RATE) as i64;
         let speaker_label = speaker.map(|shared| {
             // One guard for both: the engine needs it mutably, the library is read
             // through the same borrow, and the two fields never fight over it.
             let mut ctx = shared.lock().unwrap();
             let SpeakerCtx { engine, roster } = &mut *ctx;
-            engine.label(&window.samples, roster)
+            let name = engine.label(&window.samples, roster);
+            // Keep the window's audio under an id so the name on screen can be
+            // assigned or cropped later. `now_ms` is this window's own end: the
+            // age rule drops late arrivals, and local windows are never late.
+            let segment_id = segment_table.lock().unwrap().push(
+                &name,
+                window.offset_ms as u64,
+                window_end_ms as u64,
+                window.samples.clone(),
+                window_end_ms as u64,
+            );
+            SpeakerLabel { name, segment_id }
         });
         let raw_segments = segments.len();
         let tail = &window.samples[window.samples.len().saturating_sub(HOP)..];

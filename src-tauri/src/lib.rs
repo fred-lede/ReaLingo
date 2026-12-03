@@ -41,6 +41,10 @@ pub struct AppState {
     health: Mutex<SessionHealth>,
     #[cfg(any(target_os = "macos", windows))]
     local_models: Arc<Mutex<local::LocalModelCache>>,
+    /// The labelled windows of the running session, newest last. Not platform-gated: the
+    /// commands that read it compile everywhere, they just have nothing to read on a
+    /// platform that never labels anything.
+    speaker_segments: Mutex<speakers::segments::SegmentTable>,
 }
 
 #[derive(Clone, Default, serde::Serialize)]
@@ -283,6 +287,9 @@ async fn start_stream(
 ) -> Result<(), String> {
     halt(&state);
     *state.health.lock().unwrap() = SessionHealth::default();
+    // A new session, a new set of labelled windows: ids from the previous one must not
+    // still resolve, or a stale click would name the wrong stretch of audio.
+    *state.speaker_segments.lock().unwrap() = speakers::segments::SegmentTable::default();
     realtime::note(&app, "status", "connecting");
     realtime::note(&app, "phase", "capture");
 

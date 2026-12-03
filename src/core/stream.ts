@@ -31,6 +31,11 @@ export interface Line extends Span {
   parts?: SourcePart[];
   /** Who spoke this line: "阿明" / "講者 2" / undefined when diarization is off. */
   speaker?: string;
+  /**
+   * Which stretch of audio behind that name, so clicking the name can offer it as a voice
+   * sample. Only set while the session lives; the backend forgets the audio after ~2 minutes.
+   */
+  speakerSegment?: number;
 }
 
 /** `stopping`: input has ended, the last sentence is still on its way. */
@@ -48,7 +53,7 @@ export const sessionLines = ref<Line[]>([]);
  * server re-sends the full confirmed text plus a tentative continuation on every frame,
  * so these are assignments, never concatenations.
  */
-export const current = reactive({ source: "", sourceStash: "", target: "", targetStash: "", speaker: "" });
+export const current = reactive({ source: "", sourceStash: "", target: "", targetStash: "", speakerSegment: 0, speaker: "" });
 /** Source language the model detected, when `sourceLang` is "auto". */
 export const detectedLang = ref("");
 export const status = ref<Status>("idle");
@@ -137,6 +142,8 @@ interface Turn {
   lineId?: number;
   /** Who spoke this turn, when speaker diarization is on. */
   speaker?: string;
+  /** The audio behind that label, while the backend still holds it. */
+  speakerSegment?: number;
 }
 
 const turns = new Map<string, Turn>();
@@ -208,7 +215,7 @@ function publish(t: Turn) {
   if (!t.source && !filed(t.target)) return;
   if (t.lineId === undefined) {
     t.lineId = nextId++;
-    const row: Line = { id: t.lineId, source: t.source, target: filed(t.target), at: t.at, ...rowSpan(t), parts: [...t.parts], ...(t.speaker ? { speaker: t.speaker } : {}) };
+    const row: Line = { id: t.lineId, source: t.source, target: filed(t.target), at: t.at, ...rowSpan(t), parts: [...t.parts], ...(t.speaker ? { speaker: t.speaker } : {}), ...(t.speakerSegment ? { speakerSegment: t.speakerSegment } : {}) };
     rowsById.set(t.lineId, row);
     sessionLines.value.push(row);
     lines.value.push(row);
@@ -224,6 +231,7 @@ function publish(t: Turn) {
     Object.assign(row, rowSpan(t));
     row.parts = [...t.parts];
     if (t.speaker) row.speaker = t.speaker;
+    if (t.speakerSegment) row.speakerSegment = t.speakerSegment;
   }
 }
 
@@ -261,6 +269,7 @@ function syncCurrent() {
   current.sourceStash = t?.sourceStash ?? "";
   current.target = settings.transcribeOnly ? "" : t?.target ?? "";
   current.speaker = t?.speaker ?? "";
+  current.speakerSegment = t?.speakerSegment ?? 0;
   current.targetStash = settings.transcribeOnly ? "" : t?.targetStash ?? "";
 }
 
@@ -287,6 +296,8 @@ interface RtEvent {
   asrModel?: string;
   /** Who spoke this line, when speaker diarization is on. */
   speaker?: string;
+  /** The audio behind that name, id of a row in the backend's short segment table. */
+  speakerSegment?: number;
 }
 
 const eventsReady = listen<RtEvent>("rt://event", ({ payload: e }) => {
@@ -334,6 +345,7 @@ const eventsReady = listen<RtEvent>("rt://event", ({ payload: e }) => {
       t.source = e.text;
       t.sourceStash = e.done ? "" : e.stash;
       if (e.speaker) t.speaker = e.speaker;
+      if (e.speakerSegment) t.speakerSegment = e.speakerSegment;
       if (e.lang) detectedLang.value = e.lang;
       speaking.value = !e.done;
       if (e.done) t.sourceDone = true;

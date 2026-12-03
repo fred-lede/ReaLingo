@@ -5,6 +5,7 @@
 //! into a comparison vector lives in `local` (see the spec's platform rule).
 
 pub mod roster;
+pub mod segments;
 pub mod wav;
 
 use std::path::PathBuf;
