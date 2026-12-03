@@ -22,11 +22,27 @@ test("every speaker string exists in all three dictionaries", () => {
   // The three dictionaries are type-linked: a key missing from one is a build error, and a
   // key duplicated in one is a silent fallback. Both are caught by counting occurrences.
   const keys = ['speakers', 'speakerAdd', 'speakerSamples', 'speakerPlay', 'speakerStop', 'speakerRename',
-    'speakerDelete', 'speakerDeleteSample', 'speakerEmpty', 'speakerSource', 'speakerCrop',
+    'speakerDelete', 'speakerDeleteSample', 'speakerConfirm', 'speakerEmpty', 'speakerSource', 'speakerCrop',
     'speakerFromRecording', 'speakerFromFile', 'speakerNoCaptions', 'speakerTooShort', 'speakerShort',
     'speakerAssign', 'speakerNew', 'speakerSegmentGone', 'speakerModelFirst', 'speakerGlobalHint', 'speakerCreated'];
   for (const key of keys) {
     const hits = src.split(`\n  ${key}: `).length - 1;
     assert.equal(hits, 3, `${key} should appear once per dictionary, saw ${hits}`);
   }
+});
+
+test("the 講者 sheet opens from the icon row and the stream card", () => {
+  const s = readFileSync(new URL("../src/desktop/App.vue", import.meta.url), "utf8");
+  assert.match(s, /const showSpeakers = ref\(false\)/);
+  assert.match(s, /<Speakers v-if="showSpeakers" @close="showSpeakers = false" \/>/);
+  assert.equal((s.match(/showSpeakers = true/g) ?? []).length, 2, "exactly two entry points");
+});
+
+test("the sheet reads, renames, auditions and deletes through the core wrappers", () => {
+  const s = readFileSync(new URL("../src/desktop/components/Speakers.vue", import.meta.url), "utf8");
+  for (const fn of ["listSpeakers", "renameSpeaker", "deleteSpeaker", "deleteSample", "playSnippet", "stopSnippet"]) {
+    assert.ok(s.includes(fn), `${fn} should be wired`);
+  }
+  // Two clicks before anything is destroyed, the same rule as deleting a saved session.
+  assert.match(s, /const armed = ref\(""/);
 });

@@ -14,6 +14,7 @@ import Settings from "./components/Settings.vue";
 import About from "./components/About.vue";
 import LocaleMenu from "./components/LocaleMenu.vue";
 import History from "../shared/History.vue";
+import Speakers from "./components/Speakers.vue";
 import { locale, t } from "../core/i18n";
 import { convertTarget, convertTranscript, type TranscriptStyle } from "../core/convert";
 import { canSpeak, LANGUAGES, langName, languageCodes, modelName, PROTOCOLS, targetCodes, VOICE_LISTS, voiceLabel } from "../core/languages";
@@ -48,6 +49,7 @@ const win = getCurrentWindow();
 const showSettings = ref(false);
 const showAbout = ref(false);
 const showHistory = ref(false);
+const showSpeakers = ref(false);
 const showDiag = ref(false);
 const sourceKind = ref<SourceKind>("mic");
 const backendKeys = { detecting: "backendDetecting", metal: "backendMetal", cuda: "backendCuda", cpu: "backendCpu", unknown: "backendUnknown" } as const;
@@ -529,6 +531,12 @@ watch([lines, current], async () => {
           <path d="M6 3L2.5 8 6 13M10 3l3.5 5-3.5 5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
         </svg>
       </button>
+      <button class="btn-icon" :aria-label="t('speakers')" @click="showSpeakers = true">
+        <svg width="15" height="15" viewBox="0 0 16 16" fill="none">
+          <circle cx="8" cy="5.4" r="2.9" stroke="currentColor" stroke-width="1.5" />
+          <path d="M2.4 14c.6-2.7 2.9-4.2 5.6-4.2s5 1.5 5.6 4.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+        </svg>
+      </button>
       <button class="btn-icon" :aria-label="t('settings')" @click="showSettings = true">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
           <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" />
@@ -852,6 +860,7 @@ watch([lines, current], async () => {
             />
             <FontSize v-model:src="settings.stream.srcSize" v-model:tgt="settings.stream.tgtSize" :source-only="transcribingOnly" />
             <button class="chip" @click="showHistory = true">{{ t("history") }}</button>
+            <button class="chip" @click="showSpeakers = true">{{ t("speakers") }}</button>
             <button class="chip" :disabled="!lines.length && !rawLog.length" @click="clearStream()">{{ t("clear") }}</button>
             <button class="chip" :disabled="!lines.length" @click="exportAs('txt')">{{ t("exportTxt") }}</button>
             <button class="chip" :disabled="!lines.length" @click="exportAs('srt')">{{ t("exportSrt") }}</button>
@@ -897,6 +906,7 @@ watch([lines, current], async () => {
   <Settings v-if="showSettings" @close="showSettings = false" />
   <About v-if="showAbout" @close="showAbout = false" />
   <History v-if="showHistory" @close="showHistory = false" />
+  <Speakers v-if="showSpeakers" @close="showSpeakers = false" />
 </template>
 
 <style scoped>
