@@ -49,8 +49,8 @@ test('the overlay renders the transcript in the script the main window sends it'
 test('the main window converts the transcript at render time, stored lines untouched', () => {
   const app = read('../src/desktop/App.vue');
   const stream = read('../src/core/stream.ts');
-  assert.match(app, /convertTranscript\(l\.source, settings\.transcriptStyle, locale\.value\)/);
-  assert.match(app, /convertTranscript\(current\.source, settings\.transcriptStyle, locale\.value\)/);
+  assert.match(app, /function srcText\(source: string\)[\s\S]{0,120}convertTranscript\(source, settings\.transcriptStyle, locale\.value\)/);
+  assert.match(app, /srcText\(current\.source\)/);
   // The source stash is still converted at render time in the live row.
   assert.match(app, /convertTranscript\(current\.sourceStash/);
   // The transcript script is not a translation target: only the source rows move.

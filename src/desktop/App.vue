@@ -16,7 +16,8 @@ import LocaleMenu from "./components/LocaleMenu.vue";
 import History from "../shared/History.vue";
 import Speakers from "./components/Speakers.vue";
 import SpeakerPicker from "./components/SpeakerPicker.vue";
-import { closeCrop, cropRequest } from "../core/speakers";
+import { closeCrop, cropRequest, requestCrop, setSessionRecording } from "../core/speakers";
+import SpeakerPopover from "./components/SpeakerPopover.vue";
 import { locale, t } from "../core/i18n";
 import { convertTarget, convertTranscript, type TranscriptStyle } from "../core/convert";
 import { canSpeak, LANGUAGES, langName, languageCodes, modelName, PROTOCOLS, targetCodes, VOICE_LISTS, voiceLabel } from "../core/languages";
@@ -43,6 +44,8 @@ import {
   status,
   stop,
   warnMsg,
+  renameSpeakerLines,
+  currentSessionId,
 } from "../core/stream";
 
 type SourceKind = "mic" | "system" | "file";
@@ -187,6 +190,10 @@ void listen<{ status: string; file?: string; message?: string }>("audio://record
   recordingState.value = payload.status as typeof recordingState.value;
   recordingFile.value = payload.file ?? recordingFile.value;
   recordingError.value = payload.message ?? "";
+  // The crop window finds a session's transcript by this name; without it the waveform has to
+  // be read by eye. Fire and forget, like the history writes themselves.
+  const id = currentSessionId();
+  if (payload.file && id && payload.status !== "error") void setSessionRecording(id, payload.file).catch(() => {});
 });
 
 async function openRecordingsDir() {
@@ -317,14 +324,35 @@ const reachableTargets = computed(() => settings.mode === "local" ? langCodes.va
 const transcribingOnly = computed(() => settings.transcribeOnly);
 
 /** Prefix a speaker label onto a transcript source line, if one is set. */
-function srcDisplay(l: { source: string; speaker?: string }): string {
-  const text = convertTranscript(l.source, settings.transcriptStyle, locale.value);
-  return l.speaker ? `[${l.speaker}]  ${text}` : text;
+function srcText(source: string): string {
+  return convertTranscript(source, settings.transcriptStyle, locale.value);
 }
-function curSrcDisplay(): string {
-  const text = convertTranscript(current.source, settings.transcriptStyle, locale.value);
-  const prefix = current.speaker ? `[${current.speaker}]  ` : "";
-  return prefix + text;
+
+/**
+ * The assignment menu: an open one remembers the label it was opened on, so the name can be
+ * applied to every line that carried it.
+ */
+const spkMenu = ref<{ segmentId: number; label: string; x: number; y: number } | null>(null);
+
+function openSpk(event: MouseEvent, line: { speaker?: string; speakerSegment?: number }) {
+  const box = (event.currentTarget as HTMLElement).getBoundingClientRect();
+  spkMenu.value = { segmentId: line.speakerSegment ?? 0, label: line.speaker ?? "", x: box.left, y: box.bottom + 4 };
+}
+
+/** 「建立新講者」 hands the segment to the crop window, name still open. */
+function spkCreate(segmentId: number) {
+  spkMenu.value = null;
+  requestCrop({ segmentId });
+}
+
+function spkAssigned(result: { name: string }) {
+  if (spkMenu.value) renameSpeakerLines(spkMenu.value.label, result.name);
+  spkMenu.value = null;
+}
+
+/** The menu is only useful while the backend still holds that stretch of audio. */
+function spkTitle(line: { speakerSegment?: number }): string {
+  return line.speakerSegment ? t("speakerAssign") : t("speakerSegmentGone");
 }
 /**
  * Local ASR writes Simplified Chinese whatever the source language is, so the script of the
@@ -879,7 +907,15 @@ watch([lines, current], async () => {
           <p v-if="!lines.length && !current.target && !current.source" class="empty">{{ t(transcribingOnly ? "transcriptionStreamEmpty" : "streamEmpty") }}</p>
 
           <article v-for="l in lines" :key="l.id" class="line-item">
-            <p v-if="l.source" class="src">{{ srcDisplay(l) }}</p>
+            <p v-if="l.source" class="src">
+              <button
+                v-if="l.speaker"
+                class="spk"
+                :disabled="!l.speakerSegment"
+                :title="spkTitle(l)"
+                @click="openSpk($event, l)"
+              >{{ l.speaker }}</button>{{ srcText(l.source) }}
+            </p>
             <p v-if="l.target" class="tgt">{{ convertTarget(l.target, settings.targetLang) }}</p>
           </article>
 
@@ -888,7 +924,13 @@ watch([lines, current], async () => {
             class="line-item live"
           >
             <p v-if="current.source || current.sourceStash" class="src">
-              {{ curSrcDisplay() }}<span class="stash">{{ convertTranscript(current.sourceStash, settings.transcriptStyle, locale) }}</span>
+              <button
+                v-if="current.speaker"
+                class="spk"
+                :disabled="!current.speakerSegment"
+                :title="spkTitle(current)"
+                @click="openSpk($event, current)"
+              >{{ current.speaker }}</button>{{ srcText(current.source) }}<span class="stash">{{ convertTranscript(current.sourceStash, settings.transcriptStyle, locale) }}</span>
             </p>
             <p v-if="!transcribingOnly || current.target || current.targetStash" class="tgt">
               {{ convertTarget(current.target, settings.targetLang) }}<span class="stash">{{ convertTarget(current.targetStash, settings.targetLang) }}</span><span class="caret" />
@@ -909,6 +951,16 @@ watch([lines, current], async () => {
   <About v-if="showAbout" @close="showAbout = false" />
   <History v-if="showHistory" @close="showHistory = false" />
   <Speakers v-if="showSpeakers" @close="showSpeakers = false" />
+  <SpeakerPopover
+    v-if="spkMenu"
+    :segment-id="spkMenu.segmentId"
+    :label="spkMenu.label"
+    :x="spkMenu.x"
+    :y="spkMenu.y"
+    @assigned="spkAssigned"
+    @create="spkCreate"
+    @close="spkMenu = null"
+  />
   <SpeakerPicker
     v-if="cropRequest"
     :name="cropRequest.name"
@@ -1037,6 +1089,26 @@ watch([lines, current], async () => {
   scrollbar-gutter: stable;
 }
 .empty { margin: auto; color: var(--ink-3); font-size: 13.5px; text-align: center; max-width: 26ch; line-height: 1.6; }
+
+".spk {
+  margin-right: 8px;
+  padding: 1px 6px;
+  border: 1px solid var(--hairline);
+  border-radius: 999px;
+  background: var(--shade);
+  color: var(--ink-2);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.spk:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.spk:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
 
 .line-item { animation: slidein 0.35s var(--ease); }
 @keyframes slidein { from { opacity: 0; transform: translateY(8px); } }

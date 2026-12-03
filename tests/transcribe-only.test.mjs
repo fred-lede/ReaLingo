@@ -80,7 +80,7 @@ test('the stream files no translation while the switch is on', () => {
   assert.match(streamSource, /const filed = \(text: string\) => settings\.transcribeOnly \? "" : text;/);
   assert.match(streamSource, /target: filed\(t\.target\), at: t\.at/);
   assert.match(streamSource, /row\.target = filed\(t\.target\)/);
-  assert.match(streamSource, /entry: \{ at: t\.at, source: t\.source, target: filed\(t\.target\)/);
+  assert.match(streamSource, /entry: \{\s*at: t\.at,\s*source: t\.source,\s*target: filed\(t\.target\)/);
   assert.match(streamSource, /current\.target = settings\.transcribeOnly \? "" : t\?\.target/);
   // The history header calls such a session transcription-only in either mode.
   assert.match(streamSource, /target: settings\.transcribeOnly \? "" : settings\.targetLang,/);

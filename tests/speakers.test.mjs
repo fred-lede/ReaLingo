@@ -59,3 +59,31 @@ test("the crop window drives every selection through the pure module", () => {
   assert.match(s, /recordings\(\)/);
   assert.match(s, /openDialog|open as openDialog|plugin-dialog/);
 });
+
+test("the label in the stream is a button that opens the assignment popover", () => {
+  const s = readFileSync(new URL("../src/desktop/App.vue", import.meta.url), "utf8");
+  assert.match(s, /class="spk"/);
+  assert.match(s, /speakerSegmentGone/);
+  assert.match(s, /<SpeakerPopover/);
+});
+
+test("the popover lists the roster, a new name, and is keyboard driven", () => {
+  const s = readFileSync(new URL("../src/desktop/components/SpeakerPopover.vue", import.meta.url), "utf8");
+  for (const fn of ["listSpeakers", "assignSpeaker"]) assert.ok(s.includes(fn), `${fn} should be wired`);
+  for (const key of ["ArrowUp", "ArrowDown", "Enter", "Escape"]) assert.ok(s.includes(key), `${key} should move the popover`);
+  assert.match(s, /speakerNew/);
+});
+
+test("a saved session reads its anonymous labels through meta.speakerNames", () => {
+  const s = readFileSync(new URL("../src/shared/History.vue", import.meta.url), "utf8");
+  assert.match(s, /meta\?\.speakerNames/);
+  assert.match(s, /\?\? l\.speaker/);
+});
+
+test("history learns the recording name and the name mapping", () => {
+  const s = readFileSync(new URL("../src/core/stream.ts", import.meta.url), "utf8");
+  assert.match(s, /history_set_speaker_names/);
+  assert.match(s, /export function speakerRenames/);
+  const app = readFileSync(new URL("../src/desktop/App.vue", import.meta.url), "utf8");
+  assert.match(app, /setSessionRecording\(/);
+});

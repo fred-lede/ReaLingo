@@ -7,9 +7,15 @@ import { saveAs, type Line } from "../core/stream";
 import { settings } from "../core/store";
 import { convertTarget, convertTranscript } from "../core/convert";
 
+/** Each line keeps the label it was heard with; the session's mapping resolves it. */
+const speakerNames = computed<Record<string, string>>(
+  () => sessions.value.find((s) => s.id === openId.value)?.meta?.speakerNames ?? {},
+);
+
 function histSrc(l: { source: string; speaker?: string }): string {
   const text = convertTranscript(l.source, settings.transcriptStyle, locale.value);
-  return l.speaker ? `[${l.speaker}]  ${text}` : text;
+  if (!l.speaker) return text;
+  return `[${speakerNames.value[l.speaker] ?? l.speaker}]  ${text}`;
 }
 import { caps } from "../core/platform";
 import Sheet from "./Sheet.vue";
@@ -23,6 +29,10 @@ interface Meta {
   at: number;
   source: string;
   target: string;
+  /** Recording made by this session, by file name. */
+  recording?: string | null;
+  /** Anonymous label -> name, for a session saved before the rename happened. */
+  speakerNames?: Record<string, string> | null;
 }
 interface SessionRow {
   id: string;

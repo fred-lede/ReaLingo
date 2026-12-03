@@ -98,10 +98,17 @@ const VISIBLE_ROWS = 500;
 let sessionId = "";
 
 /** The id the live session's history file uses — "" when history is off. The speaker sheet
-needs it to attach a recording name or a name mapping to the session that is still running. */
+ * needs it to attach a recording name or a name mapping to the session that is still running. */
 export function currentSessionId(): string {
   return sessionId;
 }
+
+/**
+ * Anonymous label -> the name the user gave it this session. History stores the label with
+ * each line and this map once per session, so a session saved before a rename still reads
+ * the new name, and one saved after needs no rewriting.
+ */
+const renames = new Map<string, string>();
 
 /** Non-fatal notices: shown for a few seconds, then gone. The session keeps running. */
 function warn(text: string) {
@@ -114,7 +121,7 @@ function warn(text: string) {
  * Fire and forget: a disk that will not take the line must not stall the subtitle. It does
  * have to be said, though — otherwise the run looks recorded and is not.
  */
-function record(cmd: "history_open" | "history_append", args: object) {
+function record(cmd: "history_open" | "history_append" | "history_set_speaker_names", args: object) {
   if (!sessionId) return;
   void invoke(cmd, { id: sessionId, ...args }).catch((e) => {
     sessionId = "";
@@ -250,7 +257,18 @@ function settle(t: Turn) {
 function close(t: Turn) {
   publish(t);
   if (t.source || filed(t.target)) {
-    record("history_append", { entry: { at: t.at, source: t.source, target: filed(t.target), ...rowSpan(t), ...(t.parts.length ? { parts: t.parts } : {}) } });
+    record("history_append", {
+      entry: {
+        at: t.at,
+        source: t.source,
+        target: filed(t.target),
+        ...rowSpan(t),
+        ...(t.parts.length ? { parts: t.parts } : {}),
+        // The label as heard: history resolves it through the session's mapping, which is how
+        // a rename reaches a session that was saved before it happened.
+        ...(t.speaker ? { speaker: t.speaker } : {}),
+      },
+    });
   }
   turns.delete(t.key);
   if (t.input) {
@@ -418,8 +436,27 @@ const rawReady = listen("rt://raw", ({ payload }) => {
 
 export type Source = { kind: "device"; id: string; record?: boolean; format?: "wav" | "mp3" } | { kind: "file"; path: string };
 
+/**
+ * The user said who: every line that read `from` now reads `to`, in the visible window and in
+ * the whole session, plus the live row. The mapping goes to history with it, because a line
+ * keeps the label it arrived with.
+ */
+export function renameSpeakerLines(from: string, to: string): void {
+  if (!from || from === to) return;
+  renames.set(from, to);
+  for (const row of [...lines.value, ...sessionLines.value]) if (row.speaker === from) row.speaker = to;
+  if (current.speaker === from) current.speaker = to;
+  record("history_set_speaker_names", { names: Object.fromEntries(renames) });
+}
+
+/** What this session has been told, for the sheet or a test. */
+export function speakerRenames(): Record<string, string> {
+  return Object.fromEntries(renames);
+}
+
 /** Clears the panel and the export together: what is gone from the screen is gone from the file. */
 export function clearStream() {
+  renames.clear();
   lines.value = [];
   sessionLines.value = [];
   rowsById.clear();
