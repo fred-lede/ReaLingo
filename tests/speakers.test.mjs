@@ -35,7 +35,9 @@ test("the 講者 sheet opens from the icon row and the stream card", () => {
   const s = readFileSync(new URL("../src/desktop/App.vue", import.meta.url), "utf8");
   assert.match(s, /const showSpeakers = ref\(false\)/);
   assert.match(s, /<Speakers v-if="showSpeakers" @close="showSpeakers = false" \/>/);
-  assert.equal((s.match(/showSpeakers = true/g) ?? []).length, 2, "exactly two entry points");
+  // Two buttons, not three: a third `showSpeakers = true` re-opens the sheet when a crop
+  // window finishes, so only the click handlers count as entry points.
+  assert.equal((s.match(/@click="showSpeakers = true"/g) ?? []).length, 2, "exactly two entry points");
 });
 
 test("the sheet reads, renames, auditions and deletes through the core wrappers", () => {
@@ -45,4 +47,15 @@ test("the sheet reads, renames, auditions and deletes through the core wrappers"
   }
   // Two clicks before anything is destroyed, the same rule as deleting a saved session.
   assert.match(s, /const armed = ref\(""/);
+});
+
+test("the crop window drives every selection through the pure module", () => {
+  const s = readFileSync(new URL("../src/desktop/components/SpeakerPicker.vue", import.meta.url), "utf8");
+  assert.match(s, /from "\.\.\/\.\.\/core\/speaker-picker"/);
+  assert.match(s, /rangeFromDrag\(/);
+  assert.match(s, /sampleWarning\(/);
+  assert.match(s, /saveSpeakerSample\(/);
+  // Both sources the user asked for: a recording (with its captions) and any audio file.
+  assert.match(s, /recordings\(\)/);
+  assert.match(s, /openDialog|open as openDialog|plugin-dialog/);
 });

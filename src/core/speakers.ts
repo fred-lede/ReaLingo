@@ -1,6 +1,7 @@
 // What the speaker sheet can ask the backend for. Thin on purpose: the rules (what may be
 // stored, how long a sample must be, who a label maps to) live in Rust, and this file only
 // names the calls and their shapes so the component reads as intent.
+import { ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import type { Settings } from "./store";
 
@@ -63,11 +64,13 @@ export function listSpeakers(): Promise<SpeakerProfile[]> {
  * model folder — the backend has no copy of its own, so the app passes what it shows.
  */
 export function saveSpeakerSample(name: string, source: SampleSource, settings: Settings): Promise<SpeakerProfile> {
+  rosterRev.value += 1;
   return invoke("save_speaker_sample", { name, source, settings });
 }
 
 /** Name the voice behind one live segment; null puts the anonymous label back. */
 export function assignSpeaker(segmentId: number, name: string | null, settings: Settings): Promise<AssignResult> {
+  rosterRev.value += 1;
   return invoke("assign_speaker", { segmentId, name, settings });
 }
 
@@ -93,14 +96,17 @@ export function stopSnippet(): Promise<void> {
 }
 
 export function renameSpeaker(id: string, name: string): Promise<SpeakerProfile> {
+  rosterRev.value += 1;
   return invoke("rename_speaker", { id, name });
 }
 
 export function deleteSpeaker(id: string): Promise<void> {
+  rosterRev.value += 1;
   return invoke("delete_speaker", { id });
 }
 
 export function deleteSample(speakerId: string, sampleId: string): Promise<void> {
+  rosterRev.value += 1;
   return invoke("delete_sample", { speakerId, sampleId });
 }
 
@@ -113,3 +119,32 @@ export function setSessionRecording(sessionId: string, file: string): Promise<vo
 export function setSessionSpeakerNames(sessionId: string, names: Record<string, string>): Promise<void> {
   return invoke("history_set_speaker_names", { id: sessionId, names });
 }
+
+/**
+ * What the sheet or a stream label is asking to be cut. One request at a time, because the
+ * picker is mounted once by App.vue: a second request while one is open would be lost.
+ */
+export interface CropRequest {
+  /** Set when adding a sample to someone already in the roster. */
+  name?: string;
+  /** A stretch of the running session rather than a file on disk. */
+  segmentId?: number;
+  /** A recording to open the picker on. */
+  recordingPath?: string;
+}
+
+export const cropRequest = ref<CropRequest | null>(null);
+
+export function requestCrop(request: CropRequest) {
+  cropRequest.value = request;
+}
+
+export function closeCrop() {
+  cropRequest.value = null;
+}
+
+/**
+ * Bumped by every call that can change the roster. The sheet watches it, so a sample created
+ * in the crop window appears in the list the moment the window closes.
+ */
+export const rosterRev = ref(0);

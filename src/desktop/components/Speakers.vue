@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { t } from "../../core/i18n";
 import { formatTime } from "../../core/speaker-picker";
 import {
@@ -8,6 +8,8 @@ import {
   listSpeakers,
   playSnippet,
   renameSpeaker,
+  requestCrop,
+  rosterRev,
   stopSnippet,
   type SpeakerProfile,
 } from "../../core/speakers";
@@ -40,6 +42,8 @@ async function load() {
 }
 
 onMounted(load);
+// A sample made in the crop window shows up here without closing the sheet.
+watch(rosterRev, load);
 // The preview belongs to this window: closing the sheet must not leave a voice playing.
 onUnmounted(() => {
   if (playing.value) void stopSnippet();
@@ -113,6 +117,8 @@ async function removeSample(person: SpeakerProfile, sampleId: string) {
 <template>
   <Sheet :title="t('speakers')" @close="$emit('close')">
     <p class="hint">{{ t("speakerGlobalHint") }}</p>
+
+    <button class="chip primary add" @click="requestCrop({})">＋ {{ t("speakerAdd") }}</button>
     <p v-if="err" class="err">{{ err }}</p>
 
     <p v-if="!sorted.length" class="empty">{{ t("speakerEmpty") }}</p>
@@ -136,6 +142,7 @@ async function removeSample(person: SpeakerProfile, sampleId: string) {
 
           <span class="count">{{ person.samples.length }} {{ t("speakerSamples") }}</span>
 
+          <button class="chip" @click="requestCrop({ name: person.name })">＋ {{ t("speakerSamples") }}</button>
           <button v-if="editing !== person.id" class="chip" @click="startRename(person)">
             {{ t("speakerRename") }}
           </button>
@@ -174,6 +181,13 @@ async function removeSample(person: SpeakerProfile, sampleId: string) {
 </template>
 
 <style scoped>
+.add {
+  margin-bottom: 12px;
+}
+.add {
+  border-color: var(--accent);
+  color: var(--accent);
+}
 .hint {
   margin: 0 0 12px;
   font-size: 11.5px;

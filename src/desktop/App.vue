@@ -15,6 +15,8 @@ import About from "./components/About.vue";
 import LocaleMenu from "./components/LocaleMenu.vue";
 import History from "../shared/History.vue";
 import Speakers from "./components/Speakers.vue";
+import SpeakerPicker from "./components/SpeakerPicker.vue";
+import { closeCrop, cropRequest } from "../core/speakers";
 import { locale, t } from "../core/i18n";
 import { convertTarget, convertTranscript, type TranscriptStyle } from "../core/convert";
 import { canSpeak, LANGUAGES, langName, languageCodes, modelName, PROTOCOLS, targetCodes, VOICE_LISTS, voiceLabel } from "../core/languages";
@@ -907,6 +909,14 @@ watch([lines, current], async () => {
   <About v-if="showAbout" @close="showAbout = false" />
   <History v-if="showHistory" @close="showHistory = false" />
   <Speakers v-if="showSpeakers" @close="showSpeakers = false" />
+  <SpeakerPicker
+    v-if="cropRequest"
+    :name="cropRequest.name"
+    :segment-id="cropRequest.segmentId"
+    :recording-path="cropRequest.recordingPath"
+    @close="closeCrop()"
+    @created="showSpeakers = true"
+  />
 </template>
 
 <style scoped>
