@@ -206,6 +206,130 @@ fn running_mean(old: &[f32], new: &[f32]) -> Vec<f32> {
 
 #[cfg(test)]
 mod tests {
+
+    /// Not a check: a measurement. `REALINGO_PROBE_AUDIO=file[,file…]` cuts each
+    /// file into windows the live path would see and prints what the model
+    /// actually scores between them, because the threshold has to come from that
+    /// distribution and not from a guess.
+    #[test]
+    #[ignore = "reads real audio and prints a table"]
+    fn probe_what_the_model_actually_scores() {
+        let list = std::env::var("REALINGO_PROBE_AUDIO").unwrap_or_default();
+        fn stats(values: &[f64]) -> String {
+            if values.is_empty() {
+                return "no pairs".to_owned();
+            }
+            let mean = values.iter().sum::<f64>() / values.len() as f64;
+            let min = values.iter().cloned().fold(f64::INFINITY, f64::min);
+            let max = values.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+            let mut sorted = values.to_vec();
+            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            format!("min {min:.3} mean {mean:.3} max {max:.3} median {:.3}", sorted[sorted.len() / 2])
+        }
+
+        if list.is_empty() || std::env::var("REALINGO_PROBE_MODEL").is_err() {
+            return;
+        }
+        let dir = std::env::var("REALINGO_PROBE_MODEL").unwrap();
+        let mut engine = SpeakerEngine::load(std::path::Path::new(&dir), 0.80).expect("speaker model");
+        let mut per_file: Vec<Vec<Vec<f32>>> = Vec::new();
+        for file in list.split(',') {
+            let pcm = crate::decode::decode_file(std::path::Path::new(file), 16_000).expect("decode");
+            let heard: Vec<f32> = pcm.iter().map(|s| *s as f32 / 32768.0).collect();
+            println!("== {file}: {} s of audio", heard.len() / 16_000);
+            for window_s in [1usize, 2, 3, 5] {
+                let step = window_s * 16_000;
+                let mut vectors: Vec<Vec<f32>> = Vec::new();
+                for i in (0..heard.len().saturating_sub(step)).step_by(step) {
+                    let window = &heard[i..i + step];
+                    let peak = window.iter().fold(0f32, |a, s| a.max(s.abs()));
+                    if peak > 0.02 {
+                        if let Some(v) = engine.embed(window) {
+                            vectors.push(v);
+                        }
+                    }
+                    if vectors.len() >= 40 {
+                        break;
+                    }
+                }
+                let mut adjacent: Vec<f64> = Vec::new();
+                let mut all: Vec<f64> = Vec::new();
+                for a in 0..vectors.len() {
+                    for b in a + 1..vectors.len() {
+                        let score = cosine(&vectors[a], &vectors[b]) as f64;
+                        all.push(score);
+                        if b == a + 1 {
+                            adjacent.push(score);
+                        }
+                    }
+                }
+                println!(
+                    "  {window_s} s windows: {} vectors, adjacent {} | all {}",
+                    vectors.len(),
+                    stats(&adjacent),
+                    stats(&all)
+                );
+                // The question the threshold has to answer: what share of the
+                // same voice's own windows would a given cut keep together?
+                let below = |cut: f64| {
+                    all.iter().filter(|v| **v < cut).count() as f64 * 100.0 / all.len() as f64
+                };
+                println!(
+                    "    split at 0.30 {:.0}%  0.40 {:.0}%  0.45 {:.0}%  0.55 {:.0}%  0.70 {:.0}%  0.80 {:.0}%",
+                    below(0.30),
+                    below(0.40),
+                    below(0.45),
+                    below(0.55),
+                    below(0.70),
+                    below(0.80)
+                );
+                if window_s == 2 {
+                    per_file.push(vectors);
+                }
+            }
+        }
+        // And the live path itself: one voice, how many labels does it get?
+        for cut in [0.45f32, 0.80] {
+            let mut engine = SpeakerEngine::load(std::path::Path::new(&dir), cut as f64).expect("speaker model");
+            for file in list.split(',') {
+                let pcm = crate::decode::decode_file(std::path::Path::new(file), 16_000).expect("decode");
+                let heard: Vec<f32> = pcm.iter().map(|s| *s as f32 / 32768.0).collect();
+                let roster = Roster::empty();
+                let mut labels: Vec<String> = Vec::new();
+                let step = 2 * 16_000;
+                for i in (0..heard.len().saturating_sub(step)).step_by(step) {
+                    let window = &heard[i..i + step];
+                    let peak = window.iter().fold(0f32, |a, s| a.max(s.abs()));
+                    if peak > 0.02 {
+                        labels.push(engine.label(window, &roster));
+                        if labels.len() >= 40 {
+                            break;
+                        }
+                    }
+                }
+                let mut kinds: Vec<&String> = labels.iter().collect();
+                kinds.sort();
+                kinds.dedup();
+                println!(
+                    "  label() at {cut}: {} windows -> {} different labels ({})",
+                    labels.len(),
+                    kinds.len(),
+                    kinds.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
+                );
+            }
+        }
+
+        // Different speakers: the same position in another file's windows.
+        if per_file.len() == 2 {
+            let mut scores: Vec<f64> = Vec::new();
+            for a in &per_file[0] {
+                for b in &per_file[1] {
+                    scores.push(cosine(a, b) as f64);
+                }
+            }
+            println!("cross-file pairs (different voices expected): {}", stats(&scores));
+        }
+    }
     use super::*;
     use crate::speakers::roster::{Roster, Sample, SpeakerProfile};
 

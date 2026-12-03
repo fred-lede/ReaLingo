@@ -37,6 +37,26 @@ registerHooks({
 let seq = 0;
 const fresh = () => import(`../src/core/store.ts?test=${++seq}`);
 
+test('the speaker threshold starts where one voice still matches itself', async () => {
+  saved = undefined;
+  const store = await fresh();
+  await store.initSettings(false);
+  assert.equal(store.settings.speakerThreshold, 0.45);
+
+  // 0.80 was the shipped default and the measurement says it splits about 97% of
+  // one voice's own two-second windows, so a saved copy of it is not a choice.
+  saved = { speakerThreshold: 0.8 };
+  const moved = await fresh();
+  await moved.initSettings(false);
+  assert.equal(moved.settings.speakerThreshold, 0.45);
+
+  // Anything else the user set by hand stays.
+  saved = { speakerThreshold: 0.62 };
+  const kept = await fresh();
+  await kept.initSettings(false);
+  assert.equal(kept.settings.speakerThreshold, 0.62);
+});
+
 test('Android retains a user key in its settings fallback and saves edits', async () => {
   secure = false;
   saved = { apiKey: 'existing-key', keepScreenOn: false };

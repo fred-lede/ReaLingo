@@ -199,7 +199,9 @@ pub struct Settings {
     /// "vad" = extract per VAD window; "turn" = per complete sentence.
     #[serde(default)]
     pub speaker_granularity: String,
-    /// Cosine similarity threshold for matching against the voiceprint library (0.50–0.90).
+    /// Cosine similarity a window must reach to be called a known voice (0.30–0.70). Measured on
+    /// the bundled model: two-second windows of one voice score 0.52–0.87, different voices 0.17
+    /// at most, so the cut sits between those, not near 1.
     #[serde(default)]
     pub speaker_threshold: f64,
     /// Directory containing the 3dspeaker embedding model files.

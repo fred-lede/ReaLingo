@@ -335,9 +335,9 @@ const advancedOpen = !!settings.url;
             <input
               v-model.number="settings.speakerThreshold"
               type="range"
-              min="0.5"
-              max="0.9"
-              step="0.05"
+              min="0.3"
+              max="0.7"
+              step="0.01"
               :disabled="isRunning()"
             />
             <small>{{ settings.speakerThreshold.toFixed(2) }}</small>

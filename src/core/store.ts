@@ -185,7 +185,7 @@ export const settings = reactive<Settings>({
   speakerEnabled: false,
   speakerEnvironment: "on-site",
   speakerGranularity: "vad",
-  speakerThreshold: 0.80,
+  speakerThreshold: 0.45,
   speakerModelPath: "",
   sub: {
     mobileWidth: 88,
@@ -246,6 +246,10 @@ export async function initSettings(persist = true) {
     // Saved before the protocol was a setting: the model was what picked the 3.8 schema. With
     // no model saved either there was no choice to keep, and the new defaults stand as a pair.
     if (!saved.protocol && saved.model) settings.protocol = saved.model === MODEL_QWEN3_8 ? "qwen38" : "qwen35";
+    // 0.80 was the shipped default, and measured on this model it separates about 97% of one
+    // voice's own two-second windows — the same person came out as many speakers. A saved copy
+    // of that default is not a choice, so it moves to the value the measurement supports.
+    if (saved.speakerThreshold === 0.8) settings.speakerThreshold = 0.45;
     // The desktop's old UI-language toggle lived in localStorage; a user who ever pressed it
     // keeps that explicit choice rather than falling back to "follow system".
     const legacy = localStorage.getItem("locale");
