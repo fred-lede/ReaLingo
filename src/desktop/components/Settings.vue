@@ -299,14 +299,12 @@ const advancedOpen = !!settings.url;
 
         <div class="field">
           <span class="label">{{ t("speaker") }}</span>
-          <label class="sw">
-            <button
-              class="sw-btn"
-              :class="{ on: settings.speakerEnabled }"
-              :disabled="isRunning()"
-              @click="settings.speakerEnabled = !settings.speakerEnabled"
-            />
-          </label>
+          <button
+            class="sw"
+            :class="{ on: settings.speakerEnabled }"
+            :disabled="isRunning()"
+            @click="settings.speakerEnabled = !settings.speakerEnabled"
+          />
           <small>{{ t("speakerHint") }}</small>
         </div>
         <template v-if="settings.speakerEnabled">
