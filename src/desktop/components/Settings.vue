@@ -297,7 +297,7 @@ const advancedOpen = !!settings.url;
           <small>{{ t("paceHint") }}</small>
         </div>
 
-        <div v-if="settings.speakerEnabled" class="field">
+        <div class="field">
           <span class="label">{{ t("speaker") }}</span>
           <label class="sw">
             <button
