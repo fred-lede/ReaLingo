@@ -1,4 +1,5 @@
 use super::{asr::SubtitleSegment, glossary::GlossaryMatcher, AsrEngine, LocalModels, LocalTranslator, speaker::SpeakerEngine};
+use crate::speakers::roster::Roster;
 use super::backend_status::BackendStatus;
 use crate::{
     config::{Settings, TranslationPace},
@@ -312,6 +313,14 @@ struct TranslationJob {
     queued_at: Instant,
 }
 
+/// The engine and the named library it reads, kept together so both worker threads reach
+/// one copy. The library is read-only on this path: only assigning a segment by hand writes
+/// a voice into it, because that is where the user has said who is speaking.
+pub struct SpeakerCtx {
+    engine: SpeakerEngine,
+    roster: Roster,
+}
+
 enum GroupMessage {
     WindowStart,
     Segment(SubtitleSegment, Vec<(String, String)>, Option<String>),
@@ -398,7 +407,7 @@ impl LocalSession {
         // (not in `LocalModels`) because it is session-scoped: each live
         // session gets its own anonymous-speaker counter and running-mean
         // embeddings.
-        let speaker_engine: Option<SpeakerEngine> = if settings.speaker_enabled {
+        let speaker: Option<std::sync::Arc<std::sync::Mutex<SpeakerCtx>>> = if settings.speaker_enabled {
             let model_dir = if settings.speaker_model_path.is_empty() {
                 app.path()
                     .resolve("resources/speaker", BaseDirectory::Resource)
@@ -406,22 +415,33 @@ impl LocalSession {
             } else {
                 std::path::PathBuf::from(&settings.speaker_model_path)
             };
-            let threshold = if settings.speaker_environment == "online" {
-                0.70
-            } else {
-                0.80
-            };
-            let engine = super::speaker::SpeakerEngine::load(&model_dir, threshold)
+            let engine = super::speaker::SpeakerEngine::load(&model_dir, settings.effective_threshold() as f64)
                 .map_err(|e| {
                     let _ = app.emit(realtime::RAW_EVENT, serde_json::json!({
                         "type": "local.speaker", "status": "error", "reason": &e,
                     }));
                     e
                 })?;
+            // The named library is read once per session: a person added from the
+            // speaker page while a session is running is matched from the next one.
+            let roster = match crate::speakers::roster_dir(app) {
+                Ok(dir) => Roster::load(&dir).unwrap_or_else(|e| {
+                    let _ = app.emit(realtime::RAW_EVENT, serde_json::json!({
+                        "type": "local.speaker", "status": "warning", "reason": &e,
+                    }));
+                    Roster::empty()
+                }),
+                Err(e) => {
+                    let _ = app.emit(realtime::RAW_EVENT, serde_json::json!({
+                        "type": "local.speaker", "status": "warning", "reason": &e,
+                    }));
+                    Roster::empty()
+                }
+            };
             let _ = app.emit(realtime::RAW_EVENT, serde_json::json!({
-                "type": "local.speaker", "status": "ready",
+                "type": "local.speaker", "status": "ready", "named": roster.speakers.len(),
             }));
-            Some(engine)
+            Some(std::sync::Arc::new(std::sync::Mutex::new(SpeakerCtx { engine, roster })))
         } else {
             None
         };
@@ -437,11 +457,8 @@ impl LocalSession {
                 }))
             };
             let group_translation_tx = translation.as_ref().map(|_| translation_tx.clone());
-            // Move the speaker engine (if any) into an Arc<Mutex<_>> so both
-            // the group_loop thread and the run_asr thread can lock it.
-            let speaker_arc: Option<std::sync::Arc<std::sync::Mutex<SpeakerEngine>>> =
-                speaker_engine.map(|engine| std::sync::Arc::new(std::sync::Mutex::new(engine)));
-            let speaker_arc_group = speaker_arc.clone();
+            // Both threads read the same engine through its Mutex; the library needs no lock.
+            let speaker_group = speaker.as_ref();
             let groups = scope.spawn(move || {
                 Self::group_loop(
                     app,
@@ -450,7 +467,7 @@ impl LocalSession {
                     &settings.source_lang,
                     group_rx,
                     group_translation_tx.as_ref(),
-                    speaker_arc_group.as_ref(),
+                    speaker_group,
                 )
             });
             let asr_result = {
@@ -463,7 +480,7 @@ impl LocalSession {
                     asr,
                     &matcher,
                     &group_tx,
-                    speaker_arc.as_ref(),
+                    speaker.as_ref(),
                 )
             };
             drop(group_tx);
@@ -491,7 +508,7 @@ impl LocalSession {
         asr: &dyn AsrEngine,
         matcher: &GlossaryMatcher,
         group_tx: &Sender<GroupMessage>,
-        speaker: Option<&std::sync::Arc<std::sync::Mutex<SpeakerEngine>>>,
+        speaker: Option<&std::sync::Arc<std::sync::Mutex<SpeakerCtx>>>,
     ) -> Result<(), String> {
         let mut segmenter = SpeechSegmenter::default();
         let vad_result = app.path().resolve("resources/ggml-silero-v5.1.2.bin", BaseDirectory::Resource)
@@ -576,7 +593,7 @@ impl LocalSession {
         source_lang: &str,
         messages: GroupReceiver<GroupMessage>,
         translation_tx: Option<&Sender<TranslationJob>>,
-        _speaker: Option<&std::sync::Arc<std::sync::Mutex<SpeakerEngine>>>,
+        _speaker: Option<&std::sync::Arc<std::sync::Mutex<SpeakerCtx>>>,
     ) -> Result<(), String> {
         let mut pending_group: Option<PendingGroup> = None;
         let mut turn = 0u64;
@@ -680,7 +697,7 @@ impl LocalSession {
         committed_until_ms: &mut i64,
         last_source: &mut String,
         audio_queue_len: usize,
-        speaker: Option<&std::sync::Arc<std::sync::Mutex<SpeakerEngine>>>,
+        speaker: Option<&std::sync::Arc<std::sync::Mutex<SpeakerCtx>>>,
     ) -> Result<(), String> {
         group_tx.send(GroupMessage::WindowStart).map_err(|_| "Translation grouping worker stopped".to_string())?;
         let lang = asr_language(settings.source_lang.as_str());
@@ -690,7 +707,13 @@ impl LocalSession {
         let asr_elapsed_ms = started.elapsed().as_millis();
         // Speaker label: computed after ASR so it only applies to windows
         // that actually produced text. The Mutex is held briefly.
-        let speaker_label = speaker.map(|arc_mutex| arc_mutex.lock().unwrap().label(&window.samples));
+        let speaker_label = speaker.map(|shared| {
+            // One guard for both: the engine needs it mutably, the library is read
+            // through the same borrow, and the two fields never fight over it.
+            let mut ctx = shared.lock().unwrap();
+            let SpeakerCtx { engine, roster } = &mut *ctx;
+            engine.label(&window.samples, roster)
+        });
         let raw_segments = segments.len();
         let tail = &window.samples[window.samples.len().saturating_sub(HOP)..];
         let tail_rms = (tail.iter().map(|sample| sample * sample).sum::<f32>()

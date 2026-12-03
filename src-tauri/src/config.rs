@@ -561,6 +561,14 @@ impl Settings {
         }
     }
 
+    /// The match cut-off for speaker identification: the user's slider, in every
+    /// environment. An environment used to pick a default behind the user's back, which
+    /// made the setting a suggestion; now one number means one thing, and the hint is
+    /// where the environment is explained instead.
+    pub fn effective_threshold(&self) -> f32 {
+        self.speaker_threshold as f32
+    }
+
     /// What the ASR half is told to listen for: no audio model has a code for a script split,
     /// and the swap button can leave a 繁體 code on the source side, so send its base.
     fn asr_code(&self) -> &str {
@@ -792,6 +800,16 @@ mod tests {
             speaker_threshold: 0.80,
             speaker_model_path: String::new(),
         }
+    }
+
+    #[test]
+    fn the_threshold_is_the_users_slider_not_a_per_environment_default() {
+        let mut s = qwen(Region::Beijing, "");
+        s.speaker_environment = "online".into();
+        s.speaker_threshold = 0.62;
+        assert_eq!(s.effective_threshold(), 0.62);
+        s.speaker_environment = "on-site".into();
+        assert_eq!(s.effective_threshold(), 0.62);
     }
 
     #[test]

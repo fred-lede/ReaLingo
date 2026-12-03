@@ -13,12 +13,14 @@
 
 use std::path::Path;
 
+use crate::speakers::cosine;
+use crate::speakers::roster::Roster;
+
 use sherpa_onnx::{
     OfflineSpeakerDiarization, OfflineSpeakerDiarizationConfig,
     OfflineSpeakerSegmentationModelConfig, OfflineSpeakerSegmentationPyannoteModelConfig,
     FastClusteringConfig,
     SpeakerEmbeddingExtractor, SpeakerEmbeddingExtractorConfig,
-    SpeakerEmbeddingManager, OnlineStream,
 };
 
 /// One named speaker seen this session, with the embedding that created it.
@@ -34,7 +36,6 @@ struct SessionSpeaker {
 /// granularity) and returns the display label for that stretch of speech.
 pub struct SpeakerEngine {
     extractor: SpeakerEmbeddingExtractor,
-    stream: OnlineStream,
     session_speakers: Vec<SessionSpeaker>,
     next_id: i32,
     threshold: f64,
@@ -56,42 +57,53 @@ impl SpeakerEngine {
         };
         let extractor = SpeakerEmbeddingExtractor::create(&config)
             .ok_or_else(|| format!("speaker model could not be loaded from {}", model.display()))?;
-        let stream = extractor
-            .create_stream()
-            .ok_or("speaker stream could not be created")?;
         Ok(Self {
             extractor,
-            stream,
             session_speakers: Vec::new(),
             next_id: 1,
             threshold,
         })
     }
 
-    /// Feed one VAD window's f32 samples (16 kHz) into the extractor and
-    /// return the label. The label is either a registered name (cosine
-    /// similarity >= threshold) or an anonymous "講者 N".
+    /// Turn one stretch of speech (f32, 16 kHz) into an embedding vector.
     ///
-    /// When the extractor is not yet ready (too few samples accumulated) the
-    /// last known label is returned, or an empty string if no label exists
-    /// yet.
-    pub fn label(&mut self, samples: &[f32]) -> String {
-        self.stream
-            .accept_waveform(16_000, samples);
-        if !self.extractor.is_ready(&self.stream) {
+    /// A fresh stream per call: every caller hands over a complete window, and
+    /// reusing one stream across windows would let a silent or mis-segmented
+    /// window blur the next speaker's vector.
+    pub fn embed(&mut self, samples: &[f32]) -> Option<Vec<f32>> {
+        let stream = self.extractor.create_stream()?;
+        stream.accept_waveform(16_000, samples);
+        stream.input_finished();
+        if !self.extractor.is_ready(&stream) {
+            return None;
+        }
+        self.extractor.compute(&stream)
+    }
+
+    /// Label one VAD window: the roster's person when their saved voice is
+    /// close enough, else the closest voice seen earlier in this session, else
+    /// a fresh anonymous "講者 N".
+    ///
+    /// `roster` is taken immutably on purpose — the automatic path reads the
+    /// named library and must never grow it. Only assigning a segment by hand
+    /// writes a voice into the library, because that is where the user has said
+    /// who is speaking.
+    pub fn label(&mut self, samples: &[f32], roster: &Roster) -> String {
+        let Some(embedding) = self.embed(samples) else {
             return self
                 .session_speakers
                 .last()
                 .map(|s| s.name.clone())
                 .unwrap_or_default();
-        }
-        let Some(embedding) = self.extractor.compute(&self.stream) else {
-            return String::new();
         };
+        // The named library first: a person the user recorded beats a guess.
+        if let Some((name, _)) = roster.best_match(&embedding, self.threshold as f32) {
+            return name;
+        }
         // Compare against every session speaker; take the best match.
         let mut best: Option<(f64, usize)> = None;
         for (i, speaker) in self.session_speakers.iter().enumerate() {
-            let score = cosine_similarity(&embedding, &speaker.embedding);
+            let score = cosine(&embedding, &speaker.embedding) as f64;
             if score >= self.threshold {
                 if best.as_ref().is_none_or(|(bs, _)| score > *bs) {
                     best = Some((score, i));
@@ -112,57 +124,6 @@ impl SpeakerEngine {
             });
             name
         }
-    }
-
-}
-
-/// A persistent voiceprint library backed by `SpeakerEmbeddingManager`.
-///
-/// The manager is created once when the user first enables speaker
-/// identification and lives in `AppState` for the whole app session.
-/// `list` / `register` / `delete` are the Tauri commands the settings UI
-/// calls to manage named speakers.
-pub struct SpeakerManager {
-    manager: SpeakerEmbeddingManager,
-    dim: i32,
-}
-
-impl SpeakerManager {
-    /// Create the manager for a given embedding dimension.
-    ///
-    /// The dimension must match the one reported by the extractor model
-    /// (512 for the 3dspeaker ERes2Net model). A mismatch means the
-    /// library and the live engine would use incompatible embeddings.
-    pub fn load(dim: i32) -> Result<Self, String> {
-        let manager = SpeakerEmbeddingManager::create(dim)
-            .ok_or_else(|| format!("speaker embedding manager could not be created (dim {dim})"))?;
-        Ok(Self { manager, dim })
-    }
-
-    /// List all registered speaker names.
-    pub fn list(&self) -> Vec<String> {
-        self.manager.get_all_speakers()
-    }
-
-    /// Register a speaker by name. The embedding must have exactly `dim`
-    /// elements; a mismatched length is rejected silently.
-    pub fn register(&self, name: &str, embedding: Vec<f32>) -> Result<(), String> {
-        if embedding.len() != self.dim as usize {
-            return Err(format!(
-                "embedding length {} does not match the model dimension {}",
-                embedding.len(),
-                self.dim
-            ));
-        }
-        self.manager
-            .add(name, &embedding)
-            .then_some(())
-            .ok_or_else(|| format!("could not register speaker '{name}'"))
-    }
-
-    /// Remove a speaker. Returns `true` when the name existed.
-    pub fn delete(&self, name: &str) -> bool {
-        self.manager.remove(name)
     }
 
 }
@@ -234,19 +195,6 @@ pub fn offline_diarize(
         .collect())
 }
 
-fn cosine_similarity(a: &[f32], b: &[f32]) -> f64 {
-    if a.len() != b.len() || a.is_empty() {
-        return 0.0;
-    }
-    let dot: f64 = a.iter().zip(b.iter()).map(|(x, y)| (*x as f64) * (*y as f64)).sum();
-    let norm_a: f64 = a.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt();
-    let norm_b: f64 = b.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt();
-    if norm_a == 0.0 || norm_b == 0.0 {
-        return 0.0;
-    }
-    dot / (norm_a * norm_b)
-}
-
 /// Element-wise running mean with alpha = 0.5 (a simple exponential moving
 /// average that keeps the embedding fresh without losing the original).
 fn running_mean(old: &[f32], new: &[f32]) -> Vec<f32> {
@@ -259,18 +207,44 @@ fn running_mean(old: &[f32], new: &[f32]) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::speakers::roster::{Roster, Sample, SpeakerProfile};
 
-    #[test]
-    fn cosine_similarity_is_1_for_identical_vectors() {
-        let v: Vec<f32> = (0..512).map(|i| (i as f32) * 0.01).collect();
-        assert!((cosine_similarity(&v, &v) - 1.0).abs() < 1e-5);
+    /// A roster with one person whose single sample has this embedding. No disk:
+    /// `best_match` works on the loaded structure, and `load` would filter the
+    /// sample for its missing WAV.
+    fn roster_with_sample(name: &str, embedding: &[f32]) -> Roster {
+        let mut r = Roster::empty();
+        r.upsert(SpeakerProfile {
+            id: "p1".into(),
+            name: name.into(),
+            created_at: 0,
+            samples: vec![Sample {
+                id: "s1".into(),
+                file: "snippets/s1.wav".into(),
+                source: "segment".into(),
+                start_ms: 0,
+                end_ms: 1000,
+                duration_ms: 1000,
+                created_at: 0,
+                embedding: embedding.to_vec(),
+            }],
+        });
+        r
     }
 
     #[test]
-    fn cosine_similarity_is_0_for_orthogonal_vectors() {
-        let a = vec![1.0f32, 0.0, 0.0, 0.0];
-        let b = vec![0.0f32, 1.0, 0.0, 0.0];
-        assert!(cosine_similarity(&a, &b).abs() < 1e-5);
+    fn a_vector_matches_the_roster_person_it_came_from() {
+        let r = roster_with_sample("王總", &[1.0, 0.0, 0.0]);
+        assert_eq!(
+            r.best_match(&[1.0, 0.0, 0.0], 0.5).map(|(n, _)| n),
+            Some("王總".to_string())
+        );
+    }
+
+    #[test]
+    fn a_vector_below_the_threshold_names_nobody() {
+        let r = roster_with_sample("王總", &[1.0, 0.0, 0.0]);
+        assert!(r.best_match(&[0.0, 1.0, 0.0], 0.5).is_none());
     }
 
     #[test]

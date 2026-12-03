@@ -52,6 +52,12 @@ pub struct Roster {
     pub speakers: Vec<SpeakerProfile>,
 }
 
+impl Default for Roster {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
 impl Roster {
     pub fn empty() -> Self {
         Roster { version: 1, dim: crate::speakers::DIM, speakers: Vec::new() }
