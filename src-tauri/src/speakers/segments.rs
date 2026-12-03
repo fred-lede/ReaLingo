@@ -116,6 +116,25 @@ impl SegmentTable {
     }
 }
 
+/// Collapse samples into `buckets` peaks for a waveform: the loudest |sample| in each slice.
+/// A picker only needs to show where speech is, so this is deliberately the loud end of each
+/// slice rather than its average — an average of a short consonant vanishes.
+pub fn peak_levels(samples: &[f32], buckets: usize) -> Vec<f32> {
+    if samples.is_empty() || buckets == 0 {
+        return vec![];
+    }
+    let step = samples.len().div_ceil(buckets);
+    samples
+        .chunks(step)
+        .map(|slice| {
+            slice
+                .iter()
+                .fold(0.0f32, |loudest, s| loudest.max(s.abs()))
+                .min(1.0)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::SegmentTable;

@@ -5,6 +5,7 @@
 //! into a comparison vector lives in `local` (see the spec's platform rule).
 
 pub mod roster;
+pub mod commands;
 pub mod segments;
 pub mod wav;
 
@@ -46,4 +47,109 @@ pub fn snippet_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     let dir = roster_dir(app)?.join("snippets");
     std::fs::create_dir_all(&dir).map_err(|err| format!("{}: {err}", dir.display()))?;
     Ok(dir)
+}
+
+/// PCM 16 → the -1..1 floats the embedding model wants.
+pub fn pcm_to_f32(samples: &[i16]) -> Vec<f32> {
+    samples.iter().map(|s| *s as f32 / 32_768.0).collect()
+}
+
+/// And back, for writing a snippet WAV. Scaled by 32767 so full scale stays inside i16.
+pub fn f32_to_pcm(samples: &[f32]) -> Vec<i16> {
+    samples.iter().map(|s| (s.clamp(-1.0, 1.0) * 32_767.0) as i16).collect()
+}
+
+/// A range of a decoded file, in samples, clamped to what is actually there. Cropping comes
+/// from a drag on a waveform, so the ends can be inverted or land past the end of the file:
+/// the answer is always a usable slice, never a panic and never a negative length.
+/// Take one sample out of the roster and delete the WAV behind it. The roster methods only
+/// edit the index; a snippet with no row in it would be an orphan nobody can list or remove.
+pub fn remove_sample(dir: &std::path::Path, roster: &mut roster::Roster, speaker_id: &str, sample_id: &str) -> Result<(), String> {
+    let file = roster
+        .find_by_id(speaker_id)
+        .and_then(|profile| profile.samples.iter().find(|sample| sample.id == sample_id).map(|sample| sample.file.clone()))
+        .ok_or_else(|| format!("找不到樣本 {sample_id}"))?;
+    if !roster.remove_sample(speaker_id, sample_id) {
+        return Err(format!("找不到樣本 {sample_id}"));
+    }
+    std::fs::remove_file(dir.join(&file)).ok();
+    roster.save(dir)
+}
+
+/// Take a person out entirely: the row, and every snippet they own.
+pub fn remove_speaker(dir: &std::path::Path, roster: &mut roster::Roster, speaker_id: &str) -> Result<(), String> {
+    let profile = roster.remove(speaker_id).ok_or_else(|| format!("找不到講者 {speaker_id}"))?;
+    for sample in &profile.samples {
+        std::fs::remove_file(dir.join(&sample.file)).ok();
+    }
+    roster.save(dir)
+}
+
+/// A range of a decoded file, in samples, clamped to what is actually there. Cropping comes
+/// from a drag on a waveform, so the ends can be inverted or land past the end of the file:
+/// the answer is always a usable slice, never a panic and never a negative length.
+pub fn crop_ms(samples: &[i16], rate: u32, start_ms: u64, end_ms: u64) -> Vec<i16> {
+    let rate = rate.max(1) as u64;
+    let start = (start_ms * rate / 1000).min(samples.len() as u64) as usize;
+    let end = (end_ms * rate / 1000).min(samples.len() as u64).max(start as u64) as usize;
+    samples[start..end].to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::roster::Roster;
+
+    #[test]
+    fn the_two_pcm_scales_stay_inside_their_types() {
+        assert_eq!(pcm_to_f32(&[0, i16::MAX, i16::MIN])[0], 0.0);
+        assert!((pcm_to_f32(&[i16::MAX])[0] - 0.99997).abs() < 1e-4);
+        assert_eq!(f32_to_pcm(&[0.0, 1.0, -1.0]), vec![0, 32_767, -32_767]);
+    }
+
+    #[test]
+    fn a_crop_is_clamped_to_the_file_never_negative_and_never_empty_by_accident() {
+        let pcm: Vec<i16> = (0..32_000).collect(); // 2 s at 16 kHz
+        assert_eq!(crop_ms(&pcm, 16_000, 500, 1500).len(), 16_000);
+        // The plan had this expectation as 16_000; a 2 s file cropped from 1.9 s to the end is
+        // 0.1 s of audio, so the clamped length really is 1_600.
+        assert_eq!(crop_ms(&pcm, 16_000, 1_900, 40_000).len(), 1_600); // end past the file
+        assert!(crop_ms(&pcm, 16_000, 1_500, 500).is_empty()); // start after end
+        assert!(crop_ms(&pcm, 16_000, 40_000, 41_000).is_empty()); // wholly outside
+        assert_eq!(crop_ms(&pcm, 16_000, 0, 1_000).first(), Some(&0));
+    }
+
+    #[test]
+    fn deleting_a_person_or_a_sample_takes_its_wav_with_it() {
+        let dir = std::env::temp_dir().join(format!("realingo-speaker-{}-remove-files", std::process::id()));
+        std::fs::create_dir_all(dir.join("snippets")).unwrap();
+        let mut roster = Roster::empty();
+        let mut profile = roster::SpeakerProfile { id: "p1".into(), name: "王總".into(), created_at: 0, samples: vec![] };
+        for id in ["s1", "s2"] {
+            std::fs::write(dir.join("snippets").join(format!("{id}.wav")), b"RIFFstub".to_vec()).unwrap();
+            profile.samples.push(roster::Sample {
+                id: id.into(),
+                file: format!("snippets/{id}.wav"),
+                source: "file".into(),
+                start_ms: 0,
+                end_ms: 1000,
+                duration_ms: 1000,
+                created_at: 0,
+                embedding: vec![1.0],
+            });
+        }
+        roster.upsert(profile);
+
+        // One sample goes: its file with it, the other untouched.
+        remove_sample(&dir, &mut roster, "p1", "s1").unwrap();
+        assert!(!dir.join("snippets/s1.wav").exists());
+        assert!(dir.join("snippets/s2.wav").exists());
+        assert_eq!(roster.find_by_id("p1").unwrap().samples.len(), 1);
+
+        // The person goes: every remaining file with them.
+        remove_speaker(&dir, &mut roster, "p1").unwrap();
+        assert!(!dir.join("snippets/s2.wav").exists());
+        assert!(roster.speakers.is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

@@ -30,6 +30,12 @@ impl Player {
     /// thread (cpal streams are `!Send` on Windows) until the `Player` is dropped *and*
     /// everything queued has been played, so the last sentence is not cut off.
     pub fn start(output: &str) -> Result<Self> {
+        Self::start_with_rate(output, IN_RATE)
+    }
+
+    /// The same, for input that is not the TTS rate — a diarization snippet is 16 kHz, and
+    /// opening it at 24 kHz would play it a third faster.
+    pub fn start_with_rate(output: &str, in_rate: u32) -> Result<Self> {
         let output = output.to_owned();
         let queue = Arc::new(Mutex::new(VecDeque::<f32>::new()));
         let closed = Arc::new(AtomicBool::new(false));
@@ -56,7 +62,7 @@ impl Player {
             .map_err(|e| anyhow!(e))?;
         Ok(Self {
             queue,
-            resampler: Resampler::new(IN_RATE, rate),
+            resampler: Resampler::new(in_rate, rate),
             scratch: Vec::new(),
             pcm: Vec::new(),
             closed,

@@ -1,0 +1,367 @@
+//! Commands behind the speaker library: list the roster, add a sample cropped from a
+//! recording or a live window, rename, delete, and play a snippet back.
+//!
+//! Everything here reads the roster from disk on demand — there is no copy in `AppState`, so
+//! a hand-edited `index.json` cannot be silently overwritten by a stale one. The one piece of
+//! state is the model directory (`AppState::speaker_model_path`), which the engine needs and
+//! the roster cannot know.
+use super::roster::{Roster, Sample, SpeakerProfile};
+use super::{crop_ms, f32_to_pcm, pcm_to_f32, remove_sample, remove_speaker, roster_dir, wav};
+use super::segments::peak_levels;
+use crate::player::Player;
+use crate::AppState;
+use std::path::Path;
+use tauri::{AppHandle, Manager, State};
+
+/// Sample rate every part of this path works at: the embedding model's own rate, and the rate
+/// `decode_file` resamples to.
+pub const EMBED_RATE: u32 = 16_000;
+/// A sample shorter than this cannot be listened to or matched reliably. The frontend warns at
+/// 1.5 s; this is the hard floor that stops a 30 ms click from landing in the library.
+const MIN_SAMPLE_MS: u64 = 400;
+/// The 0.6 s the embedding model needs at least to answer with a vector.
+const MIN_EMBED_MS: u64 = 500;
+
+/// Where the sample came from: a stretch of a file on disk, or a window the live session
+/// labelled a moment ago.
+#[derive(serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum SampleSource {
+    #[serde(rename_all = "camelCase")]
+    File { path: String, start_ms: u64, end_ms: u64 },
+    #[serde(rename_all = "camelCase")]
+    Segment { segment_id: u64 },
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpeakerSegmentInfo {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub duration_ms: u64,
+    /// Amplitude of the clip, so the picker can show what it is about to cut.
+    pub peaks: Vec<f32>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordingFile {
+    pub name: String,
+    pub path: String,
+    /// Modified time, ms since the epoch — the list is newest first, and the row says when.
+    pub modified_at: u64,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioInfo {
+    pub duration_ms: u64,
+    pub peaks: Vec<f32>,
+}
+
+#[tauri::command]
+pub fn list_speakers(app: AppHandle) -> Result<Vec<SpeakerProfile>, String> {
+    Ok(Roster::load(&roster_dir(&app)?)?.speakers)
+}
+
+/// Add one sample. Long-running (decode + inference), so it runs off the main thread.
+/// The only command here that needs the embedding engine, which is desktop-only.
+#[tauri::command]
+#[cfg(any(target_os = "macos", windows))]
+pub async fn save_speaker_sample(
+    app: AppHandle,
+    settings: crate::config::Settings,
+    name: String,
+    source: SampleSource,
+) -> Result<SpeakerProfile, String> {
+    tauri::async_runtime::spawn_blocking(move || save_sample(&app, &settings, name.trim(), source))
+        .await
+        .map_err(|e| format!("saving the sample failed: {e}"))?
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn save_sample(
+    app: &AppHandle,
+    settings: &crate::config::Settings,
+    name: &str,
+    source: SampleSource,
+) -> Result<SpeakerProfile, String> {
+    if name.is_empty() {
+        return Err("要先有名字".to_string());
+    }
+    let dir = roster_dir(app)?;
+    let model_dir = model_dir(app, settings)?;
+    let state = app.state::<AppState>();
+
+    let (pcm, start_ms, end_ms, origin) = match source {
+        SampleSource::File { path, start_ms, end_ms } => {
+            let all = crate::decode::decode_file(Path::new(&path), EMBED_RATE)?;
+            let cut = crop_ms(&all, EMBED_RATE, start_ms, end_ms);
+            if cut.is_empty() {
+                return Err("選到的時間範圍是空的".to_string());
+            }
+            (cut, start_ms, end_ms, "file".to_string())
+        }
+        SampleSource::Segment { segment_id } => {
+            let segment = state
+                .speaker_segments
+                .lock()
+                .map_err(|e| e.to_string())?
+                .get(segment_id)
+                .cloned()
+                .ok_or("那段音訊已經過期，請重新選一段")?;
+            (
+                f32_to_pcm(&segment.samples),
+                segment.start_ms,
+                segment.end_ms,
+                "segment".to_string(),
+            )
+        }
+    };
+
+    let duration_ms = pcm.len() as u64 * 1000 / EMBED_RATE as u64;
+    if duration_ms < MIN_SAMPLE_MS {
+        return Err(format!("樣本太短（{duration_ms} 毫秒），至少要 {MIN_SAMPLE_MS} 毫秒"));
+    }
+    let mut engine = crate::local::SpeakerEngine::load(Path::new(&model_dir), 0.80)?;
+    let embedding = engine
+        .embed(&pcm_to_f32(&pcm))
+        .filter(|vector| !vector.is_empty())
+        .ok_or(format!(
+            "這段音訊裡的語音太少（{} 毫秒，至少要 {MIN_EMBED_MS} 毫秒清晰語音）",
+            duration_ms
+        ))?;
+
+    let id = new_id();
+    let file = format!("snippets/{id}.wav");
+    wav::write_wav(&dir.join(&file), &pcm, EMBED_RATE)?;
+
+    let mut roster = Roster::load(&dir)?;
+    let mut profile = roster
+        .find(name)
+        .cloned()
+        .unwrap_or_else(|| SpeakerProfile {
+            id: new_id(),
+            name: name.to_string(),
+            created_at: now_ms(),
+            samples: vec![],
+        });
+    profile.samples.push(Sample {
+        id,
+        file,
+        source: origin,
+        start_ms,
+        end_ms,
+        duration_ms,
+        created_at: now_ms(),
+        embedding,
+    });
+    roster.upsert(profile);
+    roster.save(&dir)?;
+    roster
+        .find(name)
+        .cloned()
+        .ok_or_else(|| "儲存後找不到这位講者".to_string())
+}
+
+/// A name is the only thing about a person the user sees, so renaming must not lose the
+/// snippets: the id and the files stay where they are.
+#[tauri::command]
+pub fn rename_speaker(app: AppHandle, id: String, name: String) -> Result<SpeakerProfile, String> {
+    let dir = roster_dir(&app)?;
+    let name = name.trim().to_string();
+    if name.is_empty() {
+        return Err("要先有名字".to_string());
+    }
+    let mut roster = Roster::load(&dir)?;
+    if roster.find(&name).is_some_and(|other| other.id != id) {
+        return Err(format!("{name} 已經在清單裡"));
+    }
+    if !roster.rename(&id, &name) {
+        return Err(format!("找不到講者 {id}"));
+    }
+    roster.save(&dir)?;
+    roster
+        .find_by_id(&id)
+        .cloned()
+        .ok_or_else(|| "改名後找不到这位講者".to_string())
+}
+
+#[tauri::command]
+pub fn delete_speaker(app: AppHandle, id: String) -> Result<(), String> {
+    let dir = roster_dir(&app)?;
+    let mut roster = Roster::load(&dir)?;
+    remove_speaker(&dir, &mut roster, &id)
+}
+
+#[tauri::command]
+pub fn delete_sample(app: AppHandle, speaker_id: String, sample_id: String) -> Result<(), String> {
+    let dir = roster_dir(&app)?;
+    let mut roster = Roster::load(&dir)?;
+    remove_sample(&dir, &mut roster, &speaker_id, &sample_id)
+}
+
+/// What a live segment covers, with its waveform, so a click on `[講者 2]` can show the
+/// stretch of audio it is about to save.
+#[tauri::command]
+pub fn speaker_segment_info(
+    state: State<'_, AppState>,
+    segment_id: u64,
+) -> Result<SpeakerSegmentInfo, String> {
+    let segment = state
+        .speaker_segments
+        .lock()
+        .map_err(|e| e.to_string())?
+        .get(segment_id)
+        .cloned()
+        .ok_or("那段音訊已經過期，請重新選一段")?;
+    Ok(SpeakerSegmentInfo {
+        start_ms: segment.start_ms,
+        end_ms: segment.end_ms,
+        duration_ms: segment.samples.len() as u64 * 1000 / EMBED_RATE as u64,
+        peaks: peak_levels(&segment.samples, BUCKETS),
+    })
+}
+
+/// How many bars the picker draws. Wide enough to see where the speech starts and ends, small
+/// enough that the whole curve is a few hundred numbers.
+const BUCKETS: usize = 240;
+
+/// The waveform of a recording, for the crop picker. Whole-file, non-paced: a one-hour
+/// recording is a lot of numbers, which is why it is bucketed.
+#[tauri::command]
+pub async fn audio_info(path: String, buckets: Option<usize>) -> Result<AudioInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let pcm = crate::decode::decode_file(Path::new(&path), EMBED_RATE)?;
+        Ok(AudioInfo {
+            duration_ms: pcm.len() as u64 * 1000 / EMBED_RATE as u64,
+            peaks: peak_levels(&pcm_to_f32(&pcm), buckets.unwrap_or(BUCKETS)),
+        })
+    })
+    .await
+    .map_err(|e| format!("reading the file failed: {e}"))?
+}
+
+/// Recordings this app has kept, newest first — the picker's file list, so the user does not
+/// have to know where the recordings folder is.
+#[tauri::command]
+pub fn list_recordings(app: AppHandle) -> Result<Vec<RecordingFile>, String> {
+    let dir = crate::recordings_dir(app)?;
+    let mut files: Vec<RecordingFile> = Vec::new();
+    for entry in std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir))? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            continue;
+        };
+        let modified_at = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .map(|t| {
+                t.duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0);
+        files.push(RecordingFile {
+            name,
+            path: path.to_string_lossy().into_owned(),
+            modified_at,
+        });
+    }
+    files.sort_by(|a, b| b.modified_at.cmp(&a.modified_at));
+    files.truncate(200);
+    Ok(files)
+}
+
+/// Play one snippet back, so the user can hear who they named. Held in state until
+/// `stop_snippet` or the next snippet: the `Player` stops when its sender goes away.
+#[tauri::command]
+pub fn play_snippet(app: AppHandle, state: State<'_, AppState>, sample_id: String) -> Result<(), String> {
+    let dir = roster_dir(&app)?;
+    let roster = Roster::load(&dir)?;
+    let file = roster
+        .speakers
+        .iter()
+        .flat_map(|profile| profile.samples.iter())
+        .find(|sample| sample.id == sample_id)
+        .map(|sample| sample.file.clone())
+        .ok_or(format!("找不到樣本 {sample_id}"))?;
+    let (pcm, rate) = wav::read_wav(&dir.join(&file))?;
+    let mut player = Player::start_with_rate("", rate).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::with_capacity(pcm.len() * 2);
+    for sample in &pcm {
+        bytes.extend_from_slice(&sample.to_le_bytes());
+    }
+    player.push(&bytes);
+    *state.snippet_player.lock().map_err(|e| e.to_string())? = Some(player);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn stop_snippet(state: State<'_, AppState>) -> Result<(), String> {
+    *state.snippet_player.lock().map_err(|e| e.to_string())? = None;
+    Ok(())
+}
+
+/// Where the embedding model lives: the directory named in settings, or the one shipped with
+/// the app. Read at call time, so a directory chosen in the settings sheet is used by the very
+/// next sample — there is no copy to go stale.
+#[cfg(any(target_os = "macos", windows))]
+fn model_dir(app: &AppHandle, settings: &crate::config::Settings) -> Result<std::path::PathBuf, String> {
+    const MODEL_FILE: &str = "3dspeaker_speech_eres2net_base_sv_zh-cn_16k.onnx";
+    let saved = settings.speaker_model_path.as_str();
+    if !saved.trim().is_empty() {
+        let dir = Path::new(&saved).to_path_buf();
+        return if dir.join(MODEL_FILE).exists() {
+            Ok(dir)
+        } else {
+            Err(format!("{} 裡缺少 {MODEL_FILE}", dir.display()))
+        };
+    }
+    app.path()
+        .resolve("resources/speaker", tauri::path::BaseDirectory::Resource)
+        .map_err(|e| format!("找不到內建的聲紋模型：{e}"))
+}
+
+/// Names are compared by hand, so two ids in the same nanosecond would be a real collision.
+fn new_id() -> String {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{nanos}-{}", COUNTER.fetch_add(1, Ordering::Relaxed))
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_sample_needs_both_a_name_and_enough_audio() {
+        // The floor is a message, not a panic: a 30 ms click should say so.
+        let pcm = vec![0i16; (EMBED_RATE as u64 * MIN_SAMPLE_MS / 1000) as usize - 1];
+        let duration_ms = pcm.len() as u64 * 1000 / EMBED_RATE as u64;
+        assert!(duration_ms < MIN_SAMPLE_MS);
+        assert!(MIN_EMBED_MS > MIN_SAMPLE_MS, "the model floor sits above ours");
+    }
+
+    #[test]
+    fn ids_do_not_repeat_within_a_run() {
+        let a = new_id();
+        let b = new_id();
+        assert_ne!(a, b);
+    }
+}

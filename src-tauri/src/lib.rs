@@ -45,6 +45,9 @@ pub struct AppState {
     /// commands that read it compile everywhere, they just have nothing to read on a
     /// platform that never labels anything.
     speaker_segments: Mutex<speakers::segments::SegmentTable>,
+    /// Held so a previewed snippet keeps playing until the next one or `stop_snippet` — a
+    /// `player::Player` closes its device stream the moment it drops.
+    snippet_player: Mutex<Option<player::Player>>,
 }
 
 #[derive(Clone, Default, serde::Serialize)]
@@ -687,6 +690,19 @@ pub fn run() {
             history::history_dir,
             tray::sync_tray,
             player::output_devices,
+            // Speaker library. Only turning audio into a voiceprint needs the embedding
+            // engine; listing, renaming, deleting, cropping and previewing run anywhere.
+            speakers::commands::list_speakers,
+            speakers::commands::rename_speaker,
+            speakers::commands::delete_speaker,
+            speakers::commands::delete_sample,
+            speakers::commands::speaker_segment_info,
+            speakers::commands::audio_info,
+            speakers::commands::list_recordings,
+            speakers::commands::play_snippet,
+            speakers::commands::stop_snippet,
+            #[cfg(any(target_os = "macos", windows))]
+            speakers::commands::save_speaker_sample,
             #[cfg(any(target_os = "macos", windows))]
             diarize_offline,
         ])
