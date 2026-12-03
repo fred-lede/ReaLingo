@@ -8,6 +8,7 @@ mod player;
 mod recording;
 pub mod realtime;
 pub mod resample;
+pub mod speakers;
 pub mod volc;
 mod secret;
 // Tray icons are a desktop concept. Mobile gets the same command surface backed by
