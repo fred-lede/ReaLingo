@@ -26,6 +26,16 @@ pub struct Meta {
     model: String,
     /// Where the audio came from: `device` or `file`.
     kind: String,
+    /// Name of the recording this session kept, in the recordings folder. Written a moment
+    /// after the session opens — the file name is only known once capture starts — which is
+    /// why the speaker picker can go from a sentence back to the audio behind it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recording: Option<String>,
+    /// Anonymous label -> the name the user gave it, for this session only. Sentences keep
+    /// whatever label they were written with; this is what the panel resolves when it shows
+    /// them, so a name assigned halfway through renames the whole session without rewriting it.
+    #[serde(rename = "speakerNames", default, skip_serializing_if = "Option::is_none")]
+    speaker_names: Option<std::collections::BTreeMap<String, String>>,
 }
 
 /// One finished sentence: its transcript and its translation.
@@ -51,6 +61,10 @@ pub struct Entry {
     /// several segments into one. Absent on lines written before parts were recorded.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     parts: Vec<SourcePart>,
+    /// Who spoke this line — a name or an anonymous label, as known when the line was
+    /// written. Absent when diarization was off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    speaker: Option<String>,
 }
 
 /// What the history panel lists: the session's own meta line plus what it costs.
@@ -103,6 +117,56 @@ fn append(app: &AppHandle, id: &str, record: &impl Serialize) -> Result<(), Stri
         .open(path(app, id)?)
         .map_err(|e| e.to_string())?;
     writeln!(f, "{line}").map_err(|e| e.to_string())
+}
+
+/// Rewrite only the meta line of a session. Everything after it is append-only evidence of
+/// what was said, and must not be touched by a metadata update.
+fn set_first_line(dir: &std::path::Path, id: &str, update: impl FnOnce(&mut Meta)) -> Result<(), String> {
+    if !slug_ok(id) {
+        return Err(format!("bad history id: {id}"));
+    }
+    let file = dir.join(format!("{id}.jsonl"));
+    let text = fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let mut lines = text.lines();
+    let first = lines.next().ok_or_else(|| format!("{} has no meta line", file.display()))?;
+    let mut meta: Meta = serde_json::from_str(first).map_err(|e| format!("{}: {e}", file.display()))?;
+    update(&mut meta);
+    let mut out = serde_json::to_string(&meta).map_err(|e| e.to_string())?;
+    for rest in lines {
+        out.push('\n');
+        out.push_str(rest);
+    }
+    out.push('\n');
+    fs::write(&file, out).map_err(|e| format!("{}: {e}", file.display()))
+}
+
+fn set_recording(dir: &std::path::Path, id: &str, file: &str) -> Result<(), String> {
+    set_first_line(dir, id, |meta| meta.recording = Some(file.to_string()))
+}
+
+fn set_speaker_names(
+    dir: &std::path::Path,
+    id: &str,
+    names: std::collections::BTreeMap<String, String>,
+) -> Result<(), String> {
+    set_first_line(dir, id, |meta| meta.speaker_names = Some(names))
+}
+
+/// Remember which recording a session produced, once capture has named it.
+#[tauri::command]
+pub fn history_set_recording(app: AppHandle, id: String, file: String) -> Result<(), String> {
+    set_recording(&dir(&app)?, &id, &file)
+}
+
+/// Save the anonymous-label mapping the session ended with, so reopening the history shows
+/// the names the user chose.
+#[tauri::command]
+pub fn history_set_speaker_names(
+    app: AppHandle,
+    id: String,
+    names: std::collections::BTreeMap<String, String>,
+) -> Result<(), String> {
+    set_speaker_names(&dir(&app)?, &id, names)
 }
 
 /// Opens the file with its meta line. Called once, when a run starts.
@@ -219,6 +283,68 @@ mod tests {
         let e: Entry = serde_json::from_str(timed).unwrap();
         assert_eq!((e.start, e.end), (Some(1200), Some(3400)));
         assert_eq!(serde_json::to_string(&e).unwrap(), timed);
+    }
+
+    /// The recording name arrives after the session file is already open, so rewriting the
+    /// meta line must not disturb a single sentence.
+    #[test]
+    fn a_session_meta_can_gain_a_recording_name_without_touching_the_sentences() {
+        let dir = temp_history("gain-recording");
+        let meta = r#"{"v":1,"at":1,"source":"auto","target":"en","model":"m","kind":"device"}"#;
+        let lines = [
+            meta,
+            r#"{"at":2,"source":"你好","target":"Hello"}"#,
+            r#"{"at":3,"source":"谢谢","target":"Thanks"}"#,
+        ];
+        fs::write(dir.join("s1.jsonl"), lines.join("\n") + "\n").unwrap();
+
+        set_recording(&dir, "s1", "microphone-123.wav").unwrap();
+
+        let after = fs::read_to_string(dir.join("s1.jsonl")).unwrap();
+        let mut got = after.lines();
+        let first = got.next().unwrap();
+        assert!(first.contains(r#""recording":"microphone-123.wav""#), "{first}");
+        // Everything the session already knew is untouched, byte for byte.
+        assert_eq!(got.next().unwrap(), lines[1]);
+        assert_eq!(got.next().unwrap(), lines[2]);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn speaker_names_are_stored_as_the_anonymous_label_mapping() {
+        let dir = temp_history("names");
+        fs::write(
+            dir.join("s1.jsonl"),
+            r#"{"v":1,"at":1,"source":"auto","target":"en","model":"m","kind":"device"}
+{"at":2,"source":"你好","target":"Hello"}
+"#,
+        )
+        .unwrap();
+
+        let mut names = std::collections::BTreeMap::new();
+        names.insert("講者 2".to_string(), "王總".to_string());
+        set_speaker_names(&dir, "s1", names).unwrap();
+
+        let first = fs::read_to_string(dir.join("s1.jsonl")).unwrap().lines().next().unwrap().to_string();
+        assert!(first.contains(r#""speakerNames":{"講者 2":"王總"}"#), "{first}");
+        let back: Meta = serde_json::from_str(&first).unwrap();
+        assert_eq!(back.speaker_names.unwrap().get("講者 2").unwrap(), "王總");
+        fs::remove_dir_all(dir).ok();
+    }
+
+    /// A line written before these fields existed must re-serialise exactly as it came in —
+    /// an absent field stays absent, so old sessions keep their shape.
+    #[test]
+    fn an_old_meta_line_gains_nothing_it_was_not_given() {
+        let meta = r#"{"v":1,"at":1,"source":"auto","target":"en","model":"m","kind":"device"}"#;
+        let m: Meta = serde_json::from_str(meta).unwrap();
+        assert_eq!(serde_json::to_string(&m).unwrap(), meta);
+    }
+
+    fn temp_history(case: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("realingo-history-{}-{case}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
     }
 
     #[test]

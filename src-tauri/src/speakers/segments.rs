@@ -17,6 +17,9 @@ use std::collections::VecDeque;
 pub struct SpeakerSegment {
     pub id: u64,
     pub label: String,
+    /// The label this segment arrived with — `講者 2` before anyone is named. Kept so a
+    /// hand-made assignment can be undone without guessing what the anonymous label was.
+    pub anon: String,
     /// Both times are on the session's audio clock — samples sent since the
     /// session started — not the wall clock. They are only ever compared with
     /// each other, because a model pause moves the wall clock without moving
@@ -66,7 +69,14 @@ impl SegmentTable {
         if now_ms.saturating_sub(end_ms) > self.max_age_ms {
             return id;
         }
-        self.segments.push_back(SpeakerSegment { id, label: label.into(), start_ms, end_ms, samples });
+        self.segments.push_back(SpeakerSegment {
+            id,
+            label: label.into(),
+            anon: label.into(),
+            start_ms,
+            end_ms,
+            samples,
+        });
         while self.segments.len() > self.max_segments {
             self.segments.pop_front();
         }
@@ -99,6 +109,19 @@ impl SegmentTable {
             if segment.label == from {
                 segment.label = to.to_owned();
                 moved += 1;
+            }
+        }
+        moved
+    }
+
+    /// Put every segment currently shown as `name` back to the anonymous label it was born
+    /// with, and report which ids moved.
+    pub fn revert(&mut self, name: &str) -> Vec<u64> {
+        let mut moved = Vec::new();
+        for segment in self.segments.iter_mut() {
+            if segment.label == name {
+                segment.label = segment.anon.clone();
+                moved.push(segment.id);
             }
         }
         moved
@@ -164,6 +187,25 @@ mod tests {
         t.push("講者 2", 2000, 2900, vec![0.3; 8], 2900);
         assert_eq!(t.relabel("講者 2", "王總"), 2);
         assert_eq!(t.label_of(t.ids_with_label("王總")[0]).as_deref(), Some("王總"));
+    }
+
+    /// Reverting must find the anonymous label each segment was born with, not guess it.
+    #[test]
+    fn a_revert_puts_a_name_back_to_the_label_it_was_given() {
+        let mut table = SegmentTable::new(50, 120_000);
+        let first = table.push("講者 1", 0, 1_000, vec![0.1; 10], 1_000);
+        let second = table.push("講者 1", 1_000, 2_000, vec![0.2; 10], 2_000);
+        let other = table.push("講者 2", 2_000, 3_000, vec![0.3; 10], 3_000);
+
+        table.relabel("講者 1", "王總");
+        assert_eq!(table.label_of(first).as_deref(), Some("王總"));
+
+        let back = table.revert("王總");
+        assert_eq!(back, vec![first, second]);
+        assert_eq!(table.label_of(first).as_deref(), Some("講者 1"));
+        assert_eq!(table.label_of(second).as_deref(), Some("講者 1"));
+        // The other speaker is untouched.
+        assert_eq!(table.label_of(other).as_deref(), Some("講者 2"));
     }
 
     #[test]

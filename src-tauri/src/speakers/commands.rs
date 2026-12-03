@@ -8,6 +8,7 @@
 use super::roster::{Roster, Sample, SpeakerProfile};
 use super::{crop_ms, f32_to_pcm, pcm_to_f32, remove_sample, remove_speaker, roster_dir, wav};
 use super::segments::peak_levels;
+use serde::Serialize;
 use crate::player::Player;
 use crate::AppState;
 use std::path::Path;
@@ -77,6 +78,73 @@ pub async fn save_speaker_sample(
     tauri::async_runtime::spawn_blocking(move || save_sample(&app, &settings, name.trim(), source))
         .await
         .map_err(|e| format!("saving the sample failed: {e}"))?
+}
+
+/// What one hand-made assignment changed: the name now on the line, the person it created
+/// or updated (`None` when the assignment was undone), and every segment id that moved —
+/// the frontend renames the matching lines with it.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssignResult {
+    pub name: String,
+    pub profile: Option<SpeakerProfile>,
+    pub relabeled: Vec<u64>,
+}
+
+/// Point at a line in the stream and say who said it. The audio behind that segment is
+/// saved as a sample of that person, and every segment the session still recognises as the
+/// same voice takes the name too.
+#[cfg(any(target_os = "macos", windows))]
+#[tauri::command]
+pub async fn assign_speaker(
+    app: AppHandle,
+    settings: crate::config::Settings,
+    segment_id: u64,
+    name: Option<String>,
+) -> Result<AssignResult, String> {
+    tauri::async_runtime::spawn_blocking(move || assign(&app, &settings, segment_id, name))
+        .await
+        .map_err(|e| format!("assigning the speaker failed: {e}"))?
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn assign(
+    app: &AppHandle,
+    settings: &crate::config::Settings,
+    segment_id: u64,
+    name: Option<String>,
+) -> Result<AssignResult, String> {
+    let state = app.state::<AppState>();
+    let shown = state
+        .speaker_segments
+        .lock()
+        .map_err(|e| e.to_string())?
+        .get(segment_id)
+        .map(|segment| (segment.label.clone(), segment.anon.clone()))
+        .ok_or("那段音訊已經過期，請重新選一段")?;
+    let (label, anon) = shown;
+
+    let Some(name) = name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty()) else {
+        // Undo: back to the anonymous label, and forget the session's mapping for it.
+        let ids = state.speaker_segments.lock().map_err(|e| e.to_string())?.revert(&label);
+        state
+            .speaker_names
+            .lock()
+            .map_err(|e| e.to_string())?
+            .retain(|_, named| named != &label);
+        return Ok(AssignResult { name: anon, profile: None, relabeled: ids });
+    };
+
+    let profile = save_sample(app, settings, &name, SampleSource::Segment { segment_id })?;
+    let ids = {
+        let mut table = state.speaker_segments.lock().map_err(|e| e.to_string())?;
+        table.relabel(&label, &name);
+        table.ids_with_label(&name)
+    };
+    // Remembered for the rest of the session, and written to the session's meta line so
+    // reopening the history renames the older lines too.
+    state.speaker_names.lock().map_err(|e| e.to_string())?.insert(anon, name.clone());
+    Ok(AssignResult { name, profile: Some(profile), relabeled: ids })
 }
 
 #[cfg(any(target_os = "macos", windows))]

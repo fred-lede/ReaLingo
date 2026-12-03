@@ -45,6 +45,9 @@ pub struct AppState {
     /// commands that read it compile everywhere, they just have nothing to read on a
     /// platform that never labels anything.
     speaker_segments: Mutex<speakers::segments::SegmentTable>,
+    /// Anonymous label -> the name the user gave it, for the session being run. Written out
+    /// to the history meta line so a saved session shows the names, not `講者 2`.
+    speaker_names: Mutex<std::collections::BTreeMap<String, String>>,
     /// Held so a previewed snippet keeps playing until the next one or `stop_snippet` — a
     /// `player::Player` closes its device stream the moment it drops.
     snippet_player: Mutex<Option<player::Player>>,
@@ -701,6 +704,12 @@ pub fn run() {
             speakers::commands::list_recordings,
             speakers::commands::play_snippet,
             speakers::commands::stop_snippet,
+            // Naming a speaker from a live segment needs the embedding engine, so it is
+            // desktop-only like the session that produced the segment.
+            #[cfg(any(target_os = "macos", windows))]
+            speakers::commands::assign_speaker,
+            history::history_set_recording,
+            history::history_set_speaker_names,
             #[cfg(any(target_os = "macos", windows))]
             speakers::commands::save_speaker_sample,
             #[cfg(any(target_os = "macos", windows))]
