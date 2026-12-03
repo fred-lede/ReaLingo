@@ -194,7 +194,12 @@ async function openMenu() {
 
 const last = computed(() => lines.value[lines.value.length - 1]);
 const live = computed(() => !!(current.source || current.target || current.sourceStash || current.targetStash));
-const src = computed(() => convertTranscript(live.value ? current.source : last.value?.source ?? "", transcriptStyle.value, uiLocale.value));
+const src = computed(() => {
+  const raw = live.value ? current.source : last.value?.source ?? "";
+  const speaker = live.value ? current.speaker : last.value?.speaker ?? "";
+  const text = convertTranscript(raw, transcriptStyle.value, uiLocale.value);
+  return speaker ? `[${speaker}]  ${text}` : text;
+});
 const tgt = computed(() => convertTarget(live.value ? current.target : last.value?.target ?? "", targetLang.value));
 const srcStash = computed(() => convertTranscript(live.value ? current.sourceStash : "", transcriptStyle.value, uiLocale.value));
 const tgtStash = computed(() => convertTarget(live.value ? current.targetStash : "", targetLang.value));

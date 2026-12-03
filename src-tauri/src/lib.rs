@@ -28,6 +28,9 @@ use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 
+#[cfg(any(target_os = "macos", windows))]
+use local::SpeakerManager;
+
 #[derive(Default)]
 pub struct AppState {
     running: Mutex<Option<Arc<AtomicBool>>>,
@@ -38,6 +41,8 @@ pub struct AppState {
     health: Mutex<SessionHealth>,
     #[cfg(any(target_os = "macos", windows))]
     local_models: Arc<Mutex<local::LocalModelCache>>,
+    #[cfg(any(target_os = "macos", windows))]
+    speaker_manager: Mutex<Option<std::sync::Arc<std::sync::Mutex<SpeakerManager>>>>,
 }
 
 #[derive(Clone, Default, serde::Serialize)]
@@ -309,6 +314,18 @@ async fn start_stream(
         })
         .await
         .map_err(|e| e.to_string())??;
+
+        // Initialize the speaker embedding library when the feature is on.
+        // The library lives in AppState for the whole session so the
+        // `list_speakers` / `register_speaker` / `delete_speaker` commands
+        // can share it without re-loading the model every time.
+        if settings.speaker_enabled {
+            let dim: i32 = 512; // 3dspeaker ERes2Net model
+            let mgr = local::SpeakerManager::load(dim)
+                .map_err(|e| e)?;
+            *state.speaker_manager.lock().unwrap() =
+                Some(std::sync::Arc::new(std::sync::Mutex::new(mgr)));
+        }
     }
 
     // The credential store wins over whatever the webview sent, so on a machine that has
@@ -554,6 +571,68 @@ fn halt(state: &State<AppState>) {
     if let Some(task) = state.task.lock().unwrap().take() { task.abort(); }
 }
 
+/* ---------- speaker diarization commands ---------- */
+
+/// Return the names of all registered speakers. The command is desktop-only
+/// (the model must have been loaded locally); on mobile it is a no-op.
+#[tauri::command]
+#[cfg(any(target_os = "macos", windows))]
+fn list_speakers(state: State<'_, AppState>) -> Vec<String> {
+    state
+        .speaker_manager
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|mgr| mgr.lock().unwrap().list())
+        .unwrap_or_default()
+}
+
+/// Register a speaker by name. The embedding is the one extracted by the
+/// live engine for that speaker; it is stored in the in-memory library.
+/// A mismatched length is rejected with an error string.
+#[tauri::command]
+#[cfg(any(target_os = "macos", windows))]
+fn register_speaker(
+    state: State<'_, AppState>,
+    name: String,
+    embedding: Vec<f32>,
+) -> Result<(), String> {
+    let guard = state.speaker_manager.lock().unwrap();
+    let mgr = guard.as_ref()
+        .ok_or_else(|| "speaker library not loaded".to_owned())?;
+    let result = mgr.lock().unwrap().register(&name, embedding);
+    result
+}
+
+/// Remove a speaker from the library. Returns `true` when the name existed.
+#[tauri::command]
+#[cfg(any(target_os = "macos", windows))]
+fn delete_speaker(state: State<'_, AppState>, name: String) -> bool {
+    state
+        .speaker_manager
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|mgr| mgr.lock().unwrap().delete(&name))
+        .unwrap_or(false)
+}
+
+/// Run offline speaker diarization over a full waveform. The caller must
+/// have resampled the audio to 16 kHz beforehand. Returns segments sorted
+/// by start time; `speaker` is a 0-based cluster index.
+#[tauri::command]
+#[cfg(any(target_os = "macos", windows))]
+fn diarize_offline(
+    app: AppHandle,
+    samples: Vec<f32>,
+) -> Result<Vec<local::OfflineSpeakerSegment>, String> {
+    let model_dir = app
+        .path()
+        .resolve("resources/speaker", tauri::path::BaseDirectory::Resource)
+        .map_err(|e| e.to_string())?;
+    local::offline_diarize(&model_dir, &samples)
+}
+
 /* ---------- phone shell ---------- */
 // The permission/status/device-name/picker surface lives in the Kotlin bridge
 // (src-tauri/android/MainActivity.kt, window.ReaLingoAndroid), not here: Tauri's
@@ -657,7 +736,15 @@ pub fn run() {
             history::history_open_dir,
             history::history_dir,
             tray::sync_tray,
-            player::output_devices
+            player::output_devices,
+            #[cfg(any(target_os = "macos", windows))]
+            list_speakers,
+            #[cfg(any(target_os = "macos", windows))]
+            register_speaker,
+            #[cfg(any(target_os = "macos", windows))]
+            delete_speaker,
+            #[cfg(any(target_os = "macos", windows))]
+            diarize_offline,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

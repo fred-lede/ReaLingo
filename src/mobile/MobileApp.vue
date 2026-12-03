@@ -270,8 +270,10 @@ async function toggleOverlay() {
 }
 function syncOverlay() {
   const active = current.source || current.sourceStash || current.target || current.targetStash;
-  const pair = active ? { source: current.source + current.sourceStash, target: current.target + current.targetStash } : lines.value[lines.value.length - 1];
-  updateOverlay({ ...settings.sub, source: convertTranscript(pair?.source ?? "", settings.transcriptStyle, locale.value), target: convertTarget(pair?.target ?? "", settings.targetLang),
+  const pair = active ? { source: current.source + current.sourceStash, target: current.target + current.targetStash, speaker: current.speaker } : lines.value[lines.value.length - 1];
+  const srcText = convertTranscript(pair?.source ?? "", settings.transcriptStyle, locale.value);
+  const prefixed = pair?.speaker ? `[${pair.speaker}]  ${srcText}` : srcText;
+  updateOverlay({ ...settings.sub, source: prefixed, target: convertTarget(pair?.target ?? "", settings.targetLang),
     empty: emptyText.value, close: t("subHide"), resize: t("overlayWidth"),
     overlayLock: t("overlayLock"),
     notification: t("captureNotification"), captureEnded: t("captureEnded"),

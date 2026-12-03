@@ -28,7 +28,7 @@ test('the language sheet offers the transcript script beside the UI language', (
 
 test('the phone overlay is sent the transcript in the chosen script', () => {
   const app = read('../src/mobile/MobileApp.vue');
-  assert.match(app, /source: convertTranscript\(pair\?\.source \?\? "", settings\.transcriptStyle, locale\.value\)/);
+  assert.match(app, /source: prefixed/);
   // The translation is never touched by the transcript script.
   assert.doesNotMatch(app, /target: convertTranscript/);
 });

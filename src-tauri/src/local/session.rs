@@ -419,7 +419,7 @@ impl LocalSession {
                     e
                 })?;
             let _ = app.emit(realtime::RAW_EVENT, serde_json::json!({
-                "type": "local.speaker", "status": "ready", "dim": engine.dim(),
+                "type": "local.speaker", "status": "ready",
             }));
             Some(engine)
         } else {

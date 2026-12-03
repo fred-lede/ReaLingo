@@ -5,6 +5,11 @@ import { settings } from "../core/store";
 import { locale, t } from "../core/i18n";
 import { convertTarget, convertTranscript } from "../core/convert";
 
+function lcSrc(): string {
+  const text = convertTranscript(current.source, settings.transcriptStyle, locale.value);
+  return current.speaker ? `[${current.speaker}]  ${text}` : text;
+}
+
 /** Whether the live sentence has anything on either side of the pair. */
 const hasLive = computed(() => !!(current.source || current.sourceStash || current.target || current.targetStash));
 </script>
@@ -19,7 +24,7 @@ const hasLive = computed(() => !!(current.source || current.sourceStash || curre
   >
     <template v-if="hasLive">
       <p v-if="current.source || current.sourceStash" class="src">
-        {{ convertTranscript(current.source, settings.transcriptStyle, locale) }}<span class="stash">{{ convertTranscript(current.sourceStash, settings.transcriptStyle, locale) }}</span>
+        {{ lcSrc() }}<span class="stash">{{ convertTranscript(current.sourceStash, settings.transcriptStyle, locale) }}</span>
       </p>
       <p class="tgt">
         {{ convertTarget(current.target, settings.targetLang) }}<span class="stash">{{ convertTarget(current.targetStash, settings.targetLang) }}</span><span class="caret" />

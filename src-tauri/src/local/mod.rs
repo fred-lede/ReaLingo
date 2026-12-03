@@ -14,6 +14,7 @@ pub use asr::{AsrEngine, WhisperEngine};
 pub use backend_status::BackendStatus;
 pub use sensevoice::SenseVoiceEngine;
 pub use session::LocalSession;
+pub use speaker::{SpeakerManager, offline_diarize, OfflineSpeakerSegment};
 use std::path::{Path, PathBuf};
 use translation::LocalTranslator;
 

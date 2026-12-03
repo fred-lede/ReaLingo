@@ -36,6 +36,8 @@ const paceOptions = computed(() => [
   { value: "complete", label: t("paceComplete") },
 ]);
 const pacePick = computed({ get: () => settings.translationPace, set: (value: string) => { settings.translationPace = value as TranslationPace; } });
+const speakerEnvPick = computed({ get: () => settings.speakerEnvironment, set: (value: string) => { settings.speakerEnvironment = value as "on-site" | "online"; } });
+const speakerGranPick = computed({ get: () => settings.speakerGranularity, set: (value: string) => { settings.speakerGranularity = value as "vad" | "turn"; } });
 const asrEngineOptions = computed(() => [
   { value: "whisper", label: "Whisper" },
   { value: "sensevoice", label: "SenseVoice" },
@@ -62,6 +64,11 @@ async function chooseModel(kind: "whisper" | "sensevoice" | "translation") {
     settings[kind === "whisper" ? "whisperModelPath" : "translationModelPath"] = path;
     if (kind === "whisper") settings.asrEngine = "whisper";
   }
+}
+
+async function chooseSpeakerModel() {
+  const dir = await openDialog({ multiple: false, directory: true });
+  if (typeof dir === "string") settings.speakerModelPath = dir;
 }
 
 // An explicit source list, not watchEffect: the call awaits before touching anything else,
@@ -289,6 +296,60 @@ const advancedOpen = !!settings.url;
           <Picker v-model="pacePick" :options="paceOptions" :disabled="isRunning()" />
           <small>{{ t("paceHint") }}</small>
         </div>
+
+        <div v-if="settings.speakerEnabled" class="field">
+          <span class="label">{{ t("speaker") }}</span>
+          <label class="sw">
+            <button
+              class="sw-btn"
+              :class="{ on: settings.speakerEnabled }"
+              :disabled="isRunning()"
+              @click="settings.speakerEnabled = !settings.speakerEnabled"
+            />
+          </label>
+          <small>{{ t("speakerHint") }}</small>
+        </div>
+        <template v-if="settings.speakerEnabled">
+          <div class="field">
+            <span class="label">{{ t("speakerEnv") }}</span>
+            <Picker
+              v-model="speakerEnvPick"
+              :options="[
+                { value: 'on-site', label: t('speakerEnvOnSite') },
+                { value: 'online', label: t('speakerEnvOnline') },
+              ]"
+              :disabled="isRunning()"
+            />
+          </div>
+          <div class="field">
+            <span class="label">{{ t("speakerGranularity") }}</span>
+            <Picker
+              v-model="speakerGranPick"
+              :options="[
+                { value: 'vad', label: t('speakerGranularityVad') },
+                { value: 'turn', label: t('speakerGranularityTurn') },
+              ]"
+              :disabled="isRunning()"
+            />
+          </div>
+          <div class="field">
+            <span class="label">{{ t("speakerThreshold") }}</span>
+            <input
+              v-model.number="settings.speakerThreshold"
+              type="range"
+              min="0.5"
+              max="0.9"
+              step="0.05"
+              :disabled="isRunning()"
+            />
+            <small>{{ settings.speakerThreshold.toFixed(2) }}</small>
+          </div>
+          <div class="field">
+            <span class="label">{{ t("speakerModel") }}</span>
+            <code class="endpoint">{{ settings.speakerModelPath || t("modelNotSelected") }}</code>
+            <button class="link" :disabled="isRunning()" @click="chooseSpeakerModel">{{ t("chooseModel") }}</button>
+          </div>
+        </template>
       </template>
 
       <template v-else>

@@ -311,6 +311,17 @@ const langCodes = computed(() => settings.mode === "local" ? LANGUAGES.map((l) =
  *  `langCodes` — see languages.ts `TARGET_ONLY`. Local mode names the language for the model. */
 const reachableTargets = computed(() => settings.mode === "local" ? langCodes.value : targetCodes(settings.protocol, settings.model));
 const transcribingOnly = computed(() => settings.transcribeOnly);
+
+/** Prefix a speaker label onto a transcript source line, if one is set. */
+function srcDisplay(l: { source: string; speaker?: string }): string {
+  const text = convertTranscript(l.source, settings.transcriptStyle, locale.value);
+  return l.speaker ? `[${l.speaker}]  ${text}` : text;
+}
+function curSrcDisplay(): string {
+  const text = convertTranscript(current.source, settings.transcriptStyle, locale.value);
+  const prefix = current.speaker ? `[${current.speaker}]  ` : "";
+  return prefix + text;
+}
 /**
  * Local ASR writes Simplified Chinese whatever the source language is, so the script of the
  * transcript is a display choice, made in the main window and pushed to the overlay.
@@ -857,7 +868,7 @@ watch([lines, current], async () => {
           <p v-if="!lines.length && !current.target && !current.source" class="empty">{{ t(transcribingOnly ? "transcriptionStreamEmpty" : "streamEmpty") }}</p>
 
           <article v-for="l in lines" :key="l.id" class="line-item">
-            <p v-if="l.source" class="src">{{ convertTranscript(l.source, settings.transcriptStyle, locale) }}</p>
+            <p v-if="l.source" class="src">{{ srcDisplay(l) }}</p>
             <p v-if="l.target" class="tgt">{{ convertTarget(l.target, settings.targetLang) }}</p>
           </article>
 
@@ -866,7 +877,7 @@ watch([lines, current], async () => {
             class="line-item live"
           >
             <p v-if="current.source || current.sourceStash" class="src">
-              {{ convertTranscript(current.source, settings.transcriptStyle, locale) }}<span class="stash">{{ convertTranscript(current.sourceStash, settings.transcriptStyle, locale) }}</span>
+              {{ curSrcDisplay() }}<span class="stash">{{ convertTranscript(current.sourceStash, settings.transcriptStyle, locale) }}</span>
             </p>
             <p v-if="!transcribingOnly || current.target || current.targetStash" class="tgt">
               {{ convertTarget(current.target, settings.targetLang) }}<span class="stash">{{ convertTarget(current.targetStash, settings.targetLang) }}</span><span class="caret" />

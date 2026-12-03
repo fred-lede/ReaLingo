@@ -14,7 +14,11 @@
 use std::path::Path;
 
 use sherpa_onnx::{
-    SpeakerEmbeddingExtractor, SpeakerEmbeddingExtractorConfig, OnlineStream,
+    OfflineSpeakerDiarization, OfflineSpeakerDiarizationConfig,
+    OfflineSpeakerSegmentationModelConfig, OfflineSpeakerSegmentationPyannoteModelConfig,
+    FastClusteringConfig,
+    SpeakerEmbeddingExtractor, SpeakerEmbeddingExtractorConfig,
+    SpeakerEmbeddingManager, OnlineStream,
 };
 
 /// One named speaker seen this session, with the embedding that created it.
@@ -110,28 +114,124 @@ impl SpeakerEngine {
         }
     }
 
-    /// Return the embedding dimension (useful for `SpeakerEmbeddingManager`).
-    pub fn dim(&self) -> i32 {
-        self.extractor.dim()
+}
+
+/// A persistent voiceprint library backed by `SpeakerEmbeddingManager`.
+///
+/// The manager is created once when the user first enables speaker
+/// identification and lives in `AppState` for the whole app session.
+/// `list` / `register` / `delete` are the Tauri commands the settings UI
+/// calls to manage named speakers.
+pub struct SpeakerManager {
+    manager: SpeakerEmbeddingManager,
+    dim: i32,
+}
+
+impl SpeakerManager {
+    /// Create the manager for a given embedding dimension.
+    ///
+    /// The dimension must match the one reported by the extractor model
+    /// (512 for the 3dspeaker ERes2Net model). A mismatch means the
+    /// library and the live engine would use incompatible embeddings.
+    pub fn load(dim: i32) -> Result<Self, String> {
+        let manager = SpeakerEmbeddingManager::create(dim)
+            .ok_or_else(|| format!("speaker embedding manager could not be created (dim {dim})"))?;
+        Ok(Self { manager, dim })
     }
 
-    /// Return the labels and embeddings registered this session as name strings.
-    pub fn speaker_names(&self) -> Vec<String> {
-        self.session_speakers.iter().map(|s| s.name.clone()).collect()
+    /// List all registered speaker names.
+    pub fn list(&self) -> Vec<String> {
+        self.manager.get_all_speakers()
     }
 
-    /// Create a no-op engine that never produces a label. Used when the
-    /// speaker feature is disabled so the type system is satisfied without
-    /// loading any model.
-    pub fn dummy() -> Self {
-        // The extractor is never used; the stream is never fed samples.
-        // We construct a minimal engine with a null extractor pointer by
-        // calling `load` with a non-existent path — it will fail, so we
-        // use an alternative: the extractor is `Option` in the struct.
-        // For now, panic: the dummy path is never actually called because
-        // `process_window` receives `None` when the feature is off.
-        unreachable!()
+    /// Register a speaker by name. The embedding must have exactly `dim`
+    /// elements; a mismatched length is rejected silently.
+    pub fn register(&self, name: &str, embedding: Vec<f32>) -> Result<(), String> {
+        if embedding.len() != self.dim as usize {
+            return Err(format!(
+                "embedding length {} does not match the model dimension {}",
+                embedding.len(),
+                self.dim
+            ));
+        }
+        self.manager
+            .add(name, &embedding)
+            .then_some(())
+            .ok_or_else(|| format!("could not register speaker '{name}'"))
     }
+
+    /// Remove a speaker. Returns `true` when the name existed.
+    pub fn delete(&self, name: &str) -> bool {
+        self.manager.remove(name)
+    }
+
+}
+
+/// One segment returned by the offline diarizer, ready to align to
+/// transcript lines.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfflineSpeakerSegment {
+    /// Start of the segment in seconds.
+    pub start: f32,
+    /// End of the segment in seconds.
+    pub end: f32,
+    /// Speaker index assigned by the clustering algorithm (0-based).
+    pub speaker: i32,
+    /// Confidence in [0.0, 1.0] when `compute_confidence` is true.
+    pub confidence: f32,
+}
+
+/// Run offline speaker diarization over a whole waveform.
+///
+/// The caller is responsible for resampling the audio to the model's native
+/// rate (typically 16 kHz) before handing it in. Returns segments sorted
+/// by start time; `speaker` is a 0-based cluster index, not a name.
+pub fn offline_diarize(
+    model_dir: &Path,
+    samples: &[f32],
+) -> Result<Vec<OfflineSpeakerSegment>, String> {
+    let model = model_dir.join("3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx");
+    let segmentation = model_dir.join("pyannote-segmentation-3-0.onnx");
+    let config = OfflineSpeakerDiarizationConfig {
+        segmentation: OfflineSpeakerSegmentationModelConfig {
+            pyannote: OfflineSpeakerSegmentationPyannoteModelConfig {
+                model: Some(segmentation.to_string_lossy().into_owned()),
+                window_shift_ratio: 0.1,
+            },
+            num_threads: 1,
+            debug: false,
+            provider: Some("cpu".to_owned()),
+        },
+        embedding: SpeakerEmbeddingExtractorConfig {
+            model: Some(model.to_string_lossy().into_owned()),
+            num_threads: 1,
+            debug: false,
+            provider: Some("cpu".to_owned()),
+        },
+        clustering: FastClusteringConfig {
+            num_clusters: -1,
+            threshold: 0.5,
+            compute_confidence: true,
+        },
+        min_duration_on: 0.3,
+        min_duration_off: 0.5,
+    };
+    let diarizer = OfflineSpeakerDiarization::create(&config)
+        .ok_or_else(|| "offline diarization model could not be loaded".to_owned())?;
+    let result = diarizer
+        .process(samples)
+        .ok_or("offline diarization processing failed")?;
+    Ok(result
+        .sort_by_start_time()
+        .into_iter()
+        .map(|seg| OfflineSpeakerSegment {
+            start: seg.start,
+            end: seg.end,
+            speaker: seg.speaker,
+            confidence: seg.confidence,
+        })
+        .collect())
 }
 
 fn cosine_similarity(a: &[f32], b: &[f32]) -> f64 {

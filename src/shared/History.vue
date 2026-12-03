@@ -6,6 +6,11 @@ import { locale, t } from "../core/i18n";
 import { saveAs, type Line } from "../core/stream";
 import { settings } from "../core/store";
 import { convertTarget, convertTranscript } from "../core/convert";
+
+function histSrc(l: { source: string; speaker?: string }): string {
+  const text = convertTranscript(l.source, settings.transcriptStyle, locale.value);
+  return l.speaker ? `[${l.speaker}]  ${text}` : text;
+}
 import { caps } from "../core/platform";
 import Sheet from "./Sheet.vue";
 
@@ -154,7 +159,7 @@ async function remove(id: string) {
       <div class="mobile-rows">
         <p v-if="!shown.length" class="mobile-no-rows">{{ t("historyPick") }}</p>
         <article v-for="l in shown" :key="l.id" class="history-row">
-          <p v-if="l.source" class="src">{{ convertTranscript(l.source, settings.transcriptStyle, locale) }}</p>
+          <p v-if="l.source" class="src">{{ histSrc(l) }}</p>
           <p v-if="l.target" class="tgt">{{ convertTarget(l.target, sessionTarget) }}</p>
         </article>
       </div>
@@ -198,7 +203,7 @@ async function remove(id: string) {
         <div class="rows">
           <p v-if="!shown.length" class="blank">{{ t("historyPick") }}</p>
           <article v-for="l in shown" :key="l.id">
-            <p v-if="l.source" class="src">{{ convertTranscript(l.source, settings.transcriptStyle, locale) }}</p>
+            <p v-if="l.source" class="src">{{ histSrc(l) }}</p>
             <p v-if="l.target" class="tgt">{{ convertTarget(l.target, sessionTarget) }}</p>
           </article>
         </div>

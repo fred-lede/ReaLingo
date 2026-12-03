@@ -13,6 +13,7 @@ test('mobile history loads, searches, exports and confirms deletion of the selec
     ref, computed, onMounted: () => {}, defineProps: () => ({ mobile: true }), defineEmits: () => {},
     settings: { history: true, targetLang: 'en' }, caps: ref({}), locale: ref('en'), t: key => key, langName: key => key,
     convertTranscript: (text) => text, convertTarget: (text) => text,
+    histSrc: (l) => l.speaker ? `[${l.speaker}]  ${l.source}` : l.source,
     invoke: async (cmd, args) => {
       calls.push([cmd, args]);
       if (cmd === 'history_list') return [...sessions];
@@ -21,7 +22,7 @@ test('mobile history loads, searches, exports and confirms deletion of the selec
       if (cmd === 'history_clear') sessions.length = 0;
     },
     saveAs: async (...args) => exports.push(args),
-  }, ['load', 'open', 'q', 'shown', 'saveRows', 'remove', 'clearAll', 'openId', 'sessions', 'props', 'err', 'settings', 't', 'when', 'pair', 'armed', 'sessionTarget', 'convertTranscript', 'convertTarget']);
+  }, ['load', 'open', 'q', 'shown', 'saveRows', 'remove', 'clearAll', 'openId', 'sessions', 'props', 'err', 'settings', 't', 'when', 'pair', 'armed', 'sessionTarget', 'convertTranscript', 'convertTarget', 'histSrc']);
   await history.load();
   assert.equal(history.openId.value, 'old');
   await history.open('new');

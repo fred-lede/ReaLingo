@@ -2,6 +2,15 @@
 import { nextTick, ref, watch } from "vue";
 import { settings } from "../core/store";
 import { convertTarget, convertTranscript } from "../core/convert";
+
+function mSrc(l: { source: string; speaker?: string }): string {
+  const text = convertTranscript(l.source, settings.transcriptStyle, locale.value);
+  return l.speaker ? `[${l.speaker}]  ${text}` : text;
+}
+function mCurSrc(): string {
+  const text = convertTranscript(current.source, settings.transcriptStyle, locale.value);
+  return current.speaker ? `[${current.speaker}]  ${text}` : text;
+}
 import type { Line } from "../core/stream";
 import { current } from "../core/session";
 import { locale, t } from "../core/i18n";
@@ -39,13 +48,13 @@ watch([() => current.target, () => current.targetStash, () => props.lines.length
     <p v-if="!lines.length && !current.target && !current.source" class="empty">{{ empty }}</p>
 
     <article v-for="l in lines" :key="l.id" class="line-item">
-      <p v-if="l.source" class="src">{{ convertTranscript(l.source, settings.transcriptStyle, locale) }}</p>
+      <p v-if="l.source" class="src">{{ mSrc(l) }}</p>
       <p class="tgt">{{ convertTarget(l.target, settings.targetLang) }}</p>
     </article>
 
     <article v-if="live && (current.source || current.target || current.sourceStash || current.targetStash)" class="line-item live">
       <p v-if="current.source || current.sourceStash" class="src">
-        {{ convertTranscript(current.source, settings.transcriptStyle, locale) }}<span class="stash">{{ convertTranscript(current.sourceStash, settings.transcriptStyle, locale) }}</span>
+        {{ mCurSrc() }}<span class="stash">{{ convertTranscript(current.sourceStash, settings.transcriptStyle, locale) }}</span>
       </p>
       <p class="tgt">
         {{ convertTarget(current.target, settings.targetLang) }}<span class="stash">{{ convertTarget(current.targetStash, settings.targetLang) }}</span><span class="caret" />
