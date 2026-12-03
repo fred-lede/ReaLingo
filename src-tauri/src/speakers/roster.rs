@@ -58,6 +58,24 @@ impl Default for Roster {
     }
 }
 
+/// Only `snippets/<file>` is a legal sample path. The roster folder is the whole world a
+/// sample knows about, so an index that points elsewhere is damage or a hand edit — not an
+/// instruction to follow. Checked once here, because every reader goes through `load`.
+pub fn inside_snippets(file: &str) -> bool {
+    let parts: Vec<_> = std::path::Path::new(file).components().collect();
+    parts.len() == 2 && parts[0].as_os_str() == "snippets" && matches!(parts[1], std::path::Component::Normal(_))
+}
+
+/// The index is read, changed and written back as one step. Two windows can be naming people at the
+/// same moment — the sheet and a stream label, say — and without this the later write lands on top
+/// of the earlier one and a person disappears.
+static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Held across every load-mutate-save of the roster.
+pub fn write_guard() -> std::sync::MutexGuard<'static, ()> {
+    WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 impl Roster {
     pub fn empty() -> Self {
         Roster { version: 1, dim: crate::speakers::DIM, speakers: Vec::new() }
@@ -77,7 +95,16 @@ impl Roster {
         let roster: Roster = match serde_json::from_str(&text) {
             Ok(roster) => roster,
             Err(err) => {
-                let backup = dir.join("index.json.bak");
+                // The backup is the last recoverable roster, so a second corrupt write must not
+                // overwrite the first one.
+                let mut backup = dir.join("index.json.bak");
+                if backup.exists() {
+                    let stamp = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or_default();
+                    backup = dir.join(format!("index.json.bak-{stamp}"));
+                }
                 std::fs::rename(&path, &backup)
                     .map_err(|move_err| format!("{}: {move_err}", backup.display()))?;
                 return Err(format!("speaker index unreadable ({err}), kept at {}", backup.display()));
@@ -87,7 +114,7 @@ impl Roster {
             .speakers
             .into_iter()
             .map(|mut speaker| {
-                speaker.samples.retain(|sample| dir.join(&sample.file).exists());
+                speaker.samples.retain(|sample| inside_snippets(&sample.file) && dir.join(&sample.file).exists());
                 speaker
             })
             .collect();
@@ -262,6 +289,24 @@ mod tests {
         assert_eq!(back.speakers.len(), 1, "the person is not the broken part");
         assert_eq!(back.speakers[0].samples.len(), 1);
         assert_eq!(back.speakers[0].samples[0].id, "s1");
+    }
+
+    #[test]
+    fn a_sample_that_points_outside_the_snippets_folder_is_refused() {
+        // The index is plain JSON a person can edit. It must not be able to turn the roster
+        // into a reader, player, or deleter of some WAV elsewhere on the disk.
+        let dir = tempdir("escape");
+        std::fs::create_dir_all(dir.join("snippets")).unwrap();
+        // The file really is there, one level up: the point is that the index can reach it.
+        let outside = dir.parent().unwrap().join(format!("realingo-escape-{}.wav", std::process::id()));
+        std::fs::write(&outside, b"RIFFstub").unwrap();
+        let mut p = profile("外人", vec![sample_with_embedding(&[1.0, 0.0])]);
+        p.samples[0].file = format!("../{}", outside.file_name().unwrap().to_string_lossy());
+        let mut roster = Roster::empty();
+        roster.upsert(p);
+        std::fs::write(dir.join("index.json"), serde_json::to_string(&roster).unwrap()).unwrap();
+        let back = Roster::load(&dir).unwrap();
+        assert_eq!(back.speakers[0].samples.len(), 0, "the sample escapes the roster folder");
     }
 
     #[test]

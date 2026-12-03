@@ -5,6 +5,10 @@
 //! exporting is handing over the file; deleting is deleting. sqlite would buy cross-session
 //! search and statistics, and neither exists yet.
 //!
+//! One line is not append-only: the first, the session's own record, is rewritten in place by
+//! [`set_first_line`] when its recording or speaker names are learned later. Everything below it
+//! is left exactly as it was, and the two writes hold one lock so neither can lose the other.
+//!
 //! Nothing is written unless the user turns history on — the setting defaults to off, and
 //! the frontend simply never calls [`history_open`] while it is.
 
@@ -110,6 +114,7 @@ fn path(app: &AppHandle, id: &str) -> Result<PathBuf, String> {
 /// Appends one record as one line. Serialising here rather than taking JSON text is what
 /// keeps a record a record: `serde_json` escapes newlines, so a line cannot split in two.
 fn append(app: &AppHandle, id: &str, record: &impl Serialize) -> Result<(), String> {
+    let _writing = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let line = serde_json::to_string(record).map_err(|e| e.to_string())?;
     let mut f = OpenOptions::new()
         .create(true)
@@ -119,12 +124,18 @@ fn append(app: &AppHandle, id: &str, record: &impl Serialize) -> Result<(), Stri
     writeln!(f, "{line}").map_err(|e| e.to_string())
 }
 
+/// Capture appends while a command rewrites the meta line, from different threads. One lock per
+/// file operation: a rewrite that read the file just before an append landed would otherwise
+/// write the old text back and lose the sentence.
+static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Rewrite only the meta line of a session. Everything after it is append-only evidence of
 /// what was said, and must not be touched by a metadata update.
 fn set_first_line(dir: &std::path::Path, id: &str, update: impl FnOnce(&mut Meta)) -> Result<(), String> {
     if !slug_ok(id) {
         return Err(format!("bad history id: {id}"));
     }
+    let _writing = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let file = dir.join(format!("{id}.jsonl"));
     let text = fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
     let mut lines = text.lines();
@@ -137,7 +148,10 @@ fn set_first_line(dir: &std::path::Path, id: &str, update: impl FnOnce(&mut Meta
         out.push_str(rest);
     }
     out.push('\n');
-    fs::write(&file, out).map_err(|e| format!("{}: {e}", file.display()))
+    // Same rewrite as the roster index: a crash halfway through must not leave a session unreadable.
+    let tmp = dir.join(format!("{id}.jsonl.tmp"));
+    fs::write(&tmp, out).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    fs::rename(&tmp, &file).map_err(|e| format!("{}: {e}", file.display()))
 }
 
 fn set_recording(dir: &std::path::Path, id: &str, file: &str) -> Result<(), String> {

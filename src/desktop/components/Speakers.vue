@@ -43,22 +43,38 @@ async function load() {
 
 onMounted(load);
 // A sample made in the crop window shows up here without closing the sheet.
-watch(rosterRev, load);
+watch(rosterRev, () => {
+  if (!mine) void load();
+});
 // The preview belongs to this window: closing the sheet must not leave a voice playing.
 onUnmounted(() => {
   if (playing.value) void stopSnippet();
 });
 
 /** A change is only reported once the list has been re-read, so the sheet never shows a row
- *  the backend no longer has. */
+ *  the backend no longer has. The mutation also bumps `rosterRev`; `mine` keeps that watcher from
+ *  reading the list a second time for a change this sheet made itself. */
+let mine = false;
 async function run(change: () => Promise<unknown>) {
   err.value = "";
+  mine = true;
   try {
     await change();
   } catch (e) {
     err.value = String(e);
   }
   await load();
+  mine = false;
+}
+
+// The sample keeps the WAV it came from: a long meeting is easier to recognise by its file name
+// than by its row number.
+function leaf(file: string) {
+  return file.split("/").pop() ?? file;
+}
+
+function dateOf(seconds: number) {
+  return new Date(seconds * 1000).toLocaleDateString(undefined, { year: "numeric", month: "2-digit", day: "2-digit" });
 }
 
 function startRename(person: SpeakerProfile) {
@@ -159,6 +175,8 @@ async function removeSample(person: SpeakerProfile, sampleId: string) {
           <li v-for="sample in person.samples" :key="sample.id" class="sample">
             <span class="when">{{ formatTime(sample.startMs) }}–{{ formatTime(sample.endMs) }}</span>
             <span class="from">{{ sample.source === "file" ? t("speakerFromFile") : t("speakerFromRecording") }}</span>
+            <span class="when" :title="t('speakerCreated')">{{ dateOf(sample.createdAt) }}</span>
+            <span class="file" :title="sample.file">{{ leaf(sample.file) }}</span>
             <button
               class="chip"
               :class="{ on: playing === sample.id }"
@@ -183,8 +201,6 @@ async function removeSample(person: SpeakerProfile, sampleId: string) {
 <style scoped>
 .add {
   margin-bottom: 12px;
-}
-.add {
   border-color: var(--accent);
   color: var(--accent);
 }

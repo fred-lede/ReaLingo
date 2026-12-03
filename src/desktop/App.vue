@@ -965,7 +965,6 @@ watch([lines, current], async () => {
     v-if="cropRequest"
     :name="cropRequest.name"
     :segment-id="cropRequest.segmentId"
-    :recording-path="cropRequest.recordingPath"
     @close="closeCrop()"
     @created="showSpeakers = true"
   />

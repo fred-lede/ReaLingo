@@ -106,6 +106,11 @@ fn listen(app: &AppHandle, settings: &Settings, rx: Receiver<SpkChunk>, stop: Ar
 
         let heard = std::mem::take(&mut window);
         let label = engine.label(&heard, &roster);
+        // With no model loaded there is nothing to say about this window. Recording an empty label
+        // would let it win the span lookup and hide a good neighbour's name.
+        if label.is_empty() {
+            continue;
+        }
         // The window goes into the segment table too, so a cloud line can be named by hand
         // exactly like a local one.
         let segment_id = state

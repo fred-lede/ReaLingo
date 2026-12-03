@@ -27,8 +27,6 @@ const props = defineProps<{
   name?: string;
   /** A stretch of the running session: no file, no captions, the whole segment preselected. */
   segmentId?: number;
-  /** Which recording to open on. */
-  recordingPath?: string;
 }>();
 const emit = defineEmits<{ created: [SpeakerProfile]; close: [] }>();
 
@@ -44,12 +42,14 @@ const peaks = ref<number[]>([]);
 const captions = ref<Caption[]>([]);
 const ticked = ref<number[]>([]);
 const drag = ref<TimeRange | null>(null);
-const path = ref(props.recordingPath ?? "");
+const path = ref("");
 const files = ref<RecordingFile[]>([]);
 const draft = ref(props.name ?? "");
 const err = ref("");
 const busy = ref(false);
 const wave = ref<HTMLElement | null>(null);
+// A segment's own timeline starts at 0 here; this is where it starts on the session clock.
+const segStart = ref(0);
 
 // One rule for both inputs: a drag the user made wins, otherwise the ticked lines do.
 const range = computed(() => rangeFromDrag(drag.value, captions.value, ticked.value, durationMs.value));
@@ -62,6 +62,7 @@ onMounted(async () => {
   try {
     if (props.segmentId) {
       const info = await segmentInfo(props.segmentId);
+      segStart.value = info.startMs;
       durationMs.value = info.durationMs;
       peaks.value = info.peaks;
       drag.value = { startMs: 0, endMs: info.durationMs };
@@ -159,8 +160,16 @@ async function create() {
   busy.value = true;
   err.value = "";
   try {
+    // A live segment carries the crop as well: named without it, the backend keeps the whole window
+    // and the narrowed selection is thrown away. The ruler here runs from the segment's own start,
+    // so the crop is added back to it.
     const source = props.segmentId
-      ? { kind: "segment" as const, segmentId: props.segmentId }
+      ? {
+          kind: "segment" as const,
+          segmentId: props.segmentId,
+          startMs: segStart.value + range.value.startMs,
+          endMs: segStart.value + range.value.endMs,
+        }
       : { kind: "file" as const, path: path.value, startMs: range.value.startMs, endMs: range.value.endMs };
     emit("created", await saveSpeakerSample(who.value, source, settings));
     closeCrop();
@@ -177,6 +186,16 @@ function bar(peak: number): string {
 }
 function left(ms: number): string {
   return `${durationMs.value ? (ms / durationMs.value) * 100 : 0}%`;
+}
+
+/** The dragged band and the ticked lines are one choice seen two ways, so the rows the band covers
+ *  light up: a drag has to show up in the list the user is reading, not only on the waveform. */
+function covered(caption: Caption): boolean {
+  const picked = range.value;
+  const from = caption.span?.startMs;
+  const to = caption.span?.endMs;
+  if (!picked || from == null || to == null) return false;
+  return to > picked.startMs && from < picked.endMs;
 }
 </script>
 
@@ -213,7 +232,7 @@ function left(ms: number): string {
 
     <ul v-if="captions.length" class="lines">
       <li v-for="(caption, i) in captions" :key="i">
-        <label :class="{ on: ticked.includes(i) }">
+        <label :class="{ on: ticked.includes(i), over: covered(caption) }">
           <input type="checkbox" :checked="ticked.includes(i)" @change="toggle(i)" />
           <span class="when">{{ formatTime(caption.at) }}</span>
           <span class="text">{{ caption.text }}</span>
@@ -315,6 +334,9 @@ function left(ms: number): string {
   font-size: 12.5px;
   color: var(--ink-2);
   cursor: pointer;
+}
+.lines label.over {
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
 }
 .lines label.on {
   background: color-mix(in srgb, var(--accent) 12%, transparent);

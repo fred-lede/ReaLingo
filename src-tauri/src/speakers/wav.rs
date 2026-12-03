@@ -7,8 +7,8 @@
 
 use std::path::Path;
 
-/// Writes the snippet, header first, in one `write`: a partial file would be
-/// unreadable anyway, and a rename-into-place by the caller keeps it atomic.
+/// Writes the snippet, header first, in one `write`: a partial file would be unreadable anyway,
+/// and the roster only lists the row once this has succeeded.
 pub fn write_wav(path: &Path, samples: &[i16], rate: u32) -> Result<(), String> {
     let data_bytes = samples.len() as u64 * 2;
     if data_bytes > u32::MAX as u64 - 36 {

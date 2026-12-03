@@ -24,7 +24,7 @@ test("every speaker string exists in all three dictionaries", () => {
   const keys = ['speakers', 'speakerAdd', 'speakerSamples', 'speakerPlay', 'speakerStop', 'speakerRename',
     'speakerDelete', 'speakerDeleteSample', 'speakerConfirm', 'speakerEmpty', 'speakerSource', 'speakerCrop',
     'speakerFromRecording', 'speakerFromFile', 'speakerNoCaptions', 'speakerTooShort', 'speakerShort',
-    'speakerAssign', 'speakerNew', 'speakerSegmentGone', 'speakerModelFirst', 'speakerGlobalHint', 'speakerCreated'];
+    'speakerAssign', 'speakerNew', 'speakerSegmentGone', 'speakerGlobalHint', 'speakerCreated'];
   for (const key of keys) {
     const hits = src.split(`\n  ${key}: `).length - 1;
     assert.equal(hits, 3, `${key} should appear once per dictionary, saw ${hits}`);
@@ -77,7 +77,8 @@ test("the popover lists the roster, a new name, and is keyboard driven", () => {
 test("a saved session reads its anonymous labels through meta.speakerNames", () => {
   const s = readFileSync(new URL("../src/shared/History.vue", import.meta.url), "utf8");
   assert.match(s, /meta\?\.speakerNames/);
-  assert.match(s, /\?\? l\.speaker/);
+  // One helper for live and saved lines, so a session cannot read two ways.
+  assert.match(s, /resolveSpeaker\(l\.speaker, speakerNames\.value\)/);
 });
 
 test("history learns the recording name and the name mapping", () => {

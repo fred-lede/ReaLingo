@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from "vue";
+import { onMounted, onUnmounted, ref } from "vue";
 import { t } from "../../core/i18n";
 import { settings } from "../../core/store";
 import { assignSpeaker, listSpeakers, type AssignResult, type SpeakerProfile } from "../../core/speakers";
@@ -18,6 +18,7 @@ const emit = defineEmits<{ assigned: [AssignResult]; create: [number]; close: []
 const people = ref<SpeakerProfile[]>([]);
 const at = ref(0);
 const err = ref("");
+const box = ref<HTMLElement | null>(null);
 
 // The last row is always 「建立新講者」, and the one before it clears the label again.
 const rows = ref<string[]>([]);
@@ -25,13 +26,27 @@ function rowKeys() {
   rows.value = [...people.value.map((p) => p.name), "__new", "__none"];
 }
 
+// Keys and outside clicks are heard on the window: the menu is not a form the user tabs into, and
+// a click that lands outside it never reaches this element, so `@click.self` alone could not close it.
+function outside(event: PointerEvent) {
+  if (box.value && !box.value.contains(event.target as Node)) emit("close");
+}
+
 onMounted(async () => {
+  window.addEventListener("keydown", onKey);
+  window.addEventListener("pointerdown", outside, true);
+  box.value?.focus();
   try {
     people.value = await listSpeakers();
   } catch (e) {
     err.value = String(e);
   }
   rowKeys();
+});
+
+onUnmounted(() => {
+  window.removeEventListener("keydown", onKey);
+  window.removeEventListener("pointerdown", outside, true);
 });
 
 async function choose(key: string) {
@@ -66,7 +81,7 @@ function onKey(event: KeyboardEvent) {
 </script>
 
 <template>
-  <div class="pop" :style="{ left: `${x}px`, top: `${y}px` }" tabindex="-1" @keydown="onKey" @click.self="emit('close')">
+  <div ref="box" class="pop" :style="{ left: `${x}px`, top: `${y}px` }">
     <p v-if="err" class="err">{{ err }}</p>
     <button
       v-for="(key, i) in rows"

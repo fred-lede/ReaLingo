@@ -5,7 +5,7 @@
 //! a hand-edited `index.json` cannot be silently overwritten by a stale one. The one piece of
 //! state is the model directory (`AppState::speaker_model_path`), which the engine needs and
 //! the roster cannot know.
-use super::roster::{Roster, Sample, SpeakerProfile};
+use super::roster::{self, Roster, Sample, SpeakerProfile};
 use super::{crop_ms, f32_to_pcm, pcm_to_f32, remove_sample, remove_speaker, roster_dir, wav};
 use super::segments::peak_levels;
 use serde::Serialize;
@@ -31,7 +31,23 @@ pub enum SampleSource {
     #[serde(rename_all = "camelCase")]
     File { path: String, start_ms: u64, end_ms: u64 },
     #[serde(rename_all = "camelCase")]
-    Segment { segment_id: u64 },
+    Segment {
+        segment_id: u64,
+        /// A crop inside the stretch, on the same clock the segment is indexed by. Without it the
+        /// whole window is kept.
+        start_ms: Option<u64>,
+        end_ms: Option<u64>,
+    },
+}
+
+/// The part of a live segment to keep. A crop sits on the session's clock, the same one the
+/// segment's own start and end sit on, and is clamped inside it; a reversed or empty choice is
+/// not a choice, so the whole window stands.
+fn segment_window(seg_start: u64, seg_end: u64, start: Option<u64>, end: Option<u64>) -> (u64, u64) {
+    match (start, end) {
+        (Some(from), Some(to)) if to > from => (from.max(seg_start), to.min(seg_end)),
+        _ => (seg_start, seg_end),
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -143,7 +159,14 @@ fn assign(
         return Ok(AssignResult { name: anon, profile: None, relabeled: ids });
     };
 
-    let profile = save_sample(app, settings, &name, SampleSource::Segment { segment_id })?;
+    // Naming a label keeps the whole stretch it was heard over: choosing a narrower crop is
+    // something the user does by hand in the picker.
+    let profile = save_sample(
+        app,
+        settings,
+        &name,
+        SampleSource::Segment { segment_id, start_ms: None, end_ms: None },
+    )?;
     let ids = {
         let mut table = state.speaker_segments.lock().map_err(|e| e.to_string())?;
         table.relabel(&label, &name);
@@ -178,7 +201,7 @@ fn save_sample(
             }
             (cut, start_ms, end_ms, "file".to_string())
         }
-        SampleSource::Segment { segment_id } => {
+        SampleSource::Segment { segment_id, start_ms, end_ms } => {
             let segment = state
                 .speaker_segments
                 .lock()
@@ -186,10 +209,17 @@ fn save_sample(
                 .get(segment_id)
                 .cloned()
                 .ok_or("那段音訊已經過期，請重新選一段")?;
+            let (from, to) = segment_window(segment.start_ms, segment.end_ms, start_ms, end_ms);
             (
-                f32_to_pcm(&segment.samples),
-                segment.start_ms,
-                segment.end_ms,
+                // The stored clip begins at the segment, so the crop is measured from there.
+                crop_ms(
+                    &f32_to_pcm(&segment.samples),
+                    EMBED_RATE,
+                    from - segment.start_ms,
+                    to - segment.start_ms,
+                ),
+                from,
+                to,
                 "segment".to_string(),
             )
         }
@@ -199,7 +229,8 @@ fn save_sample(
     if duration_ms < MIN_SAMPLE_MS {
         return Err(format!("樣本太短（{duration_ms} 毫秒），至少要 {MIN_SAMPLE_MS} 毫秒"));
     }
-    let mut engine = crate::local::SpeakerEngine::load(Path::new(&model_dir), 0.80)?;
+    let mut engine =
+        crate::local::SpeakerEngine::load(Path::new(&model_dir), settings.effective_threshold() as f64)?;
     let embedding = engine
         .embed(&pcm_to_f32(&pcm))
         .filter(|vector| !vector.is_empty())
@@ -212,6 +243,7 @@ fn save_sample(
     let file = format!("snippets/{id}.wav");
     wav::write_wav(&dir.join(&file), &pcm, EMBED_RATE)?;
 
+    let _writing = roster::write_guard();
     let mut roster = Roster::load(&dir)?;
     let mut profile = roster
         .find(name)
@@ -249,6 +281,7 @@ pub fn rename_speaker(app: AppHandle, id: String, name: String) -> Result<Speake
     if name.is_empty() {
         return Err("要先有名字".to_string());
     }
+    let _writing = roster::write_guard();
     let mut roster = Roster::load(&dir)?;
     if roster.find(&name).is_some_and(|other| other.id != id) {
         return Err(format!("{name} 已經在清單裡"));
@@ -266,6 +299,7 @@ pub fn rename_speaker(app: AppHandle, id: String, name: String) -> Result<Speake
 #[tauri::command]
 pub fn delete_speaker(app: AppHandle, id: String) -> Result<(), String> {
     let dir = roster_dir(&app)?;
+    let _writing = roster::write_guard();
     let mut roster = Roster::load(&dir)?;
     remove_speaker(&dir, &mut roster, &id)
 }
@@ -273,6 +307,7 @@ pub fn delete_speaker(app: AppHandle, id: String) -> Result<(), String> {
 #[tauri::command]
 pub fn delete_sample(app: AppHandle, speaker_id: String, sample_id: String) -> Result<(), String> {
     let dir = roster_dir(&app)?;
+    let _writing = roster::write_guard();
     let mut roster = Roster::load(&dir)?;
     remove_sample(&dir, &mut roster, &speaker_id, &sample_id)
 }
@@ -424,6 +459,19 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_segment_crop_is_clamped_inside_the_window_it_came_from() {
+        // Nothing chosen: the whole stretch the session labelled.
+        assert_eq!(segment_window(10_000, 12_000, None, None), (10_000, 12_000));
+        // A drag inside the stretch keeps just that part.
+        assert_eq!(segment_window(10_000, 12_000, Some(10_500), Some(11_200)), (10_500, 11_200));
+        // A drag wider than the segment is pulled back to its edges.
+        assert_eq!(segment_window(10_000, 12_000, Some(9_000), Some(20_000)), (10_000, 12_000));
+        // Reversed or empty: keep the whole window rather than save nothing.
+        assert_eq!(segment_window(10_000, 12_000, Some(11_000), Some(11_000)), (10_000, 12_000));
+        assert_eq!(segment_window(10_000, 12_000, Some(11_500), Some(10_500)), (10_000, 12_000));
+    }
 
     #[test]
     fn a_sample_needs_both_a_name_and_enough_audio() {

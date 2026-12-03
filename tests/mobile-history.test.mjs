@@ -13,6 +13,7 @@ test('mobile history loads, searches, exports and confirms deletion of the selec
     ref, computed, onMounted: () => {}, defineProps: () => ({ mobile: true }), defineEmits: () => {},
     settings: { history: true, targetLang: 'en' }, caps: ref({}), locale: ref('en'), t: key => key, langName: key => key,
     convertTranscript: (text) => text, convertTarget: (text) => text,
+    resolveSpeaker: (label, saved) => (label ? (saved && saved[label]) || label : ''),
     histSrc: (l) => l.speaker ? `[${l.speaker}]  ${l.source}` : l.source,
     invoke: async (cmd, args) => {
       calls.push([cmd, args]);

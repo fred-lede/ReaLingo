@@ -115,22 +115,16 @@ export function setSessionRecording(sessionId: string, file: string): Promise<vo
   return invoke("history_set_recording", { id: sessionId, file });
 }
 
-/** Save the anonymous-label-to-name mapping the session ended with. */
-export function setSessionSpeakerNames(sessionId: string, names: Record<string, string>): Promise<void> {
-  return invoke("history_set_speaker_names", { id: sessionId, names });
-}
-
 /**
- * What the sheet or a stream label is asking to be cut. One request at a time, because the
- * picker is mounted once by App.vue: a second request while one is open would be lost.
+ * What the sheet or a stream label is asking to be cut: a stretch of the running session, or a
+ * plain open to crop a file. One request at a time, because App.vue mounts a single picker — a
+ * second request while one is open would be lost.
  */
 export interface CropRequest {
   /** Set when adding a sample to someone already in the roster. */
   name?: string;
   /** A stretch of the running session rather than a file on disk. */
   segmentId?: number;
-  /** A recording to open the picker on. */
-  recordingPath?: string;
 }
 
 export const cropRequest = ref<CropRequest | null>(null);

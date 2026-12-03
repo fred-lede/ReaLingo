@@ -61,9 +61,6 @@ pub fn f32_to_pcm(samples: &[f32]) -> Vec<i16> {
     samples.iter().map(|s| (s.clamp(-1.0, 1.0) * 32_767.0) as i16).collect()
 }
 
-/// A range of a decoded file, in samples, clamped to what is actually there. Cropping comes
-/// from a drag on a waveform, so the ends can be inverted or land past the end of the file:
-/// the answer is always a usable slice, never a panic and never a negative length.
 /// Take one sample out of the roster and delete the WAV behind it. The roster methods only
 /// edit the index; a snippet with no row in it would be an orphan nobody can list or remove.
 pub fn remove_sample(dir: &std::path::Path, roster: &mut roster::Roster, speaker_id: &str, sample_id: &str) -> Result<(), String> {

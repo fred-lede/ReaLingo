@@ -443,6 +443,9 @@ export type Source = { kind: "device"; id: string; record?: boolean; format?: "w
  */
 export function renameSpeakerLines(from: string, to: string): void {
   if (!from || from === to) return;
+  // What was already renamed to `from` follows the new name: history stores one hop per label,
+  // so 講者 1 -> 王總 -> 李總 has to end as 講者 1 -> 李總, not a chain the reader walks twice.
+  for (const [label, named] of [...renames]) if (named === from) renames.set(label, to);
   renames.set(from, to);
   for (const row of [...lines.value, ...sessionLines.value]) if (row.speaker === from) row.speaker = to;
   if (current.speaker === from) current.speaker = to;
@@ -466,6 +469,7 @@ export function clearStream() {
 /** `speak` is decided by the caller: whether the setting may take effect for this source. */
 export async function start(source: Source, speak: boolean) {
   runGeneration++;
+  renames.clear(); // a new session gets its own anonymous labels; last session's names must not follow
   connectionPhase.value = "capture";
   errorMsg.value = "";
   warnMsg.value = "";

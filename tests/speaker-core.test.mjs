@@ -42,13 +42,12 @@ test('the wrappers call the commands the backend actually registers', async () =
   await core.deleteSpeaker('p1');
   await core.deleteSample('p1', 's1');
   await core.setSessionRecording('2026-12-03', 'microphone-1.wav');
-  await core.setSessionSpeakerNames('2026-12-03', { '講者 2': '王總' });
   assert.deepEqual(
     INVOKED.map((c) => c.cmd),
     [
       'list_speakers', 'save_speaker_sample', 'assign_speaker', 'speaker_segment_info',
       'audio_info', 'list_recordings', 'play_snippet', 'stop_snippet', 'rename_speaker',
-      'delete_speaker', 'delete_sample', 'history_set_recording', 'history_set_speaker_names',
+      'delete_speaker', 'delete_sample', 'history_set_recording',
     ],
   );
   // Rust argument names arrive camelCase, and the settings the model path comes from are
@@ -60,11 +59,21 @@ test('the wrappers call the commands the backend actually registers', async () =
   assert.deepEqual(INVOKED[3].args, { segmentId: 7 });
   assert.deepEqual(INVOKED[8].args, { id: 'p1', name: '王小明' });
   assert.deepEqual(INVOKED[10].args, { speakerId: 'p1', sampleId: 's1' });
-  assert.deepEqual(INVOKED[12].args, { id: '2026-12-03', names: { '講者 2': '王總' } });
+  assert.deepEqual(INVOKED[11].args, { id: '2026-12-03', file: 'microphone-1.wav' });
+  // The waveform and the preview are the picker's two reads of a file.
+  assert.deepEqual(INVOKED[4].args, { path: '/r/m.wav', buckets: 240 });
+  assert.deepEqual(INVOKED[6].args, { sampleId: 's1' });
+  assert.deepEqual(INVOKED[9].args, { id: 'p1' });
   // Unassigning keeps the shape: name null means "put the anonymous label back".
   INVOKED.length = 0;
   await core.assignSpeaker(7, null, { mode: 'local' });
   assert.equal(INVOKED[0].args.name, null);
+});
+
+test('a crop inside a live segment travels with it, not just the segment id', async () => {
+  INVOKED.length = 0;
+  await core.saveSpeakerSample('王總', { kind: 'segment', segmentId: 7, startMs: 11_000, endMs: 12_500 }, { mode: 'local' });
+  assert.deepEqual(INVOKED[0].args.source, { kind: 'segment', segmentId: 7, startMs: 11_000, endMs: 12_500 });
 });
 
 test('a dragged range stays inside the file and keeps its order', () => {

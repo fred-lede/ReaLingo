@@ -299,6 +299,10 @@ async fn start_stream(
     // A new session, a new set of labelled windows: ids from the previous one must not
     // still resolve, or a stale click would name the wrong stretch of audio.
     *state.speaker_segments.lock().unwrap() = speakers::segments::SegmentTable::default();
+    // The names and the cloud labels belong to the session that made them: left over, a new
+    // session's lines would be relabelled by the last one.
+    state.speaker_names.lock().unwrap().clear();
+    state.cloud_labels.lock().unwrap().clear();
     realtime::note(&app, "status", "connecting");
     realtime::note(&app, "phase", "capture");
 
