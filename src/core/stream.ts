@@ -97,6 +97,12 @@ const VISIBLE_ROWS = 500;
  */
 let sessionId = "";
 
+/** The id the live session's history file uses — "" when history is off. The speaker sheet
+needs it to attach a recording name or a name mapping to the session that is still running. */
+export function currentSessionId(): string {
+  return sessionId;
+}
+
 /** Non-fatal notices: shown for a few seconds, then gone. The session keeps running. */
 function warn(text: string) {
   warnMsg.value = text;
