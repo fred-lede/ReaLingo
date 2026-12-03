@@ -1090,7 +1090,7 @@ watch([lines, current], async () => {
 }
 .empty { margin: auto; color: var(--ink-3); font-size: 13.5px; text-align: center; max-width: 26ch; line-height: 1.6; }
 
-".spk {
+.spk {
   margin-right: 8px;
   padding: 1px 6px;
   border: 1px solid var(--hairline);

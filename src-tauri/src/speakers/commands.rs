@@ -62,7 +62,15 @@ pub struct AudioInfo {
 
 #[tauri::command]
 pub fn list_speakers(app: AppHandle) -> Result<Vec<SpeakerProfile>, String> {
-    Ok(Roster::load(&roster_dir(&app)?)?.speakers)
+    // The vectors are what the matcher needs, not the screen: a few dozen people would be
+    // a couple of hundred KB of base64 per refresh for a list of names.
+    let mut roster = Roster::load(&roster_dir(&app)?)?;
+    for person in &mut roster.speakers {
+        for sample in &mut person.samples {
+            sample.embedding.clear();
+        }
+    }
+    Ok(roster.speakers)
 }
 
 /// Add one sample. Long-running (decode + inference), so it runs off the main thread.
