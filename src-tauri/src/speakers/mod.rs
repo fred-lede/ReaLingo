@@ -6,7 +6,9 @@
 
 pub mod roster;
 pub mod commands;
+pub mod cloud;
 pub mod segments;
+pub mod span_match;
 pub mod wav;
 
 use std::path::PathBuf;

@@ -379,7 +379,7 @@ pub fn stop_snippet(state: State<'_, AppState>) -> Result<(), String> {
 /// the app. Read at call time, so a directory chosen in the settings sheet is used by the very
 /// next sample — there is no copy to go stale.
 #[cfg(any(target_os = "macos", windows))]
-fn model_dir(app: &AppHandle, settings: &crate::config::Settings) -> Result<std::path::PathBuf, String> {
+pub(crate) fn model_dir(app: &AppHandle, settings: &crate::config::Settings) -> Result<std::path::PathBuf, String> {
     const MODEL_FILE: &str = "3dspeaker_speech_eres2net_base_sv_zh-cn_16k.onnx";
     let saved = settings.speaker_model_path.as_str();
     if !saved.trim().is_empty() {

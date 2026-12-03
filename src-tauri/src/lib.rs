@@ -48,6 +48,9 @@ pub struct AppState {
     /// Anonymous label -> the name the user gave it, for the session being run. Written out
     /// to the history meta line so a saved session shows the names, not `講者 2`.
     speaker_names: Mutex<std::collections::BTreeMap<String, String>>,
+    /// Voices heard locally in cloud mode, placed on the session's audio clock and matched
+    /// to the server's sentences when they arrive.
+    cloud_labels: Mutex<Vec<speakers::span_match::SpeakerLabel>>,
     /// Held so a previewed snippet keeps playing until the next one or `stop_snippet` — a
     /// `player::Player` closes its device stream the moment it drops.
     snippet_player: Mutex<Option<player::Player>>,
@@ -351,7 +354,7 @@ async fn start_stream(
     let queue_chunks = if settings.mode == ExecutionMode::Local {
         if matches!(&source, Source::File { .. }) { 32 } else { 256 }
     } else { 64 };
-    let (tx, rx) = tokio::sync::mpsc::channel::<Vec<i16>>(queue_chunks);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<i16>>(queue_chunks);
 
     #[cfg(any(target_os = "macos", windows))]
     let live_capture = matches!(&source, Source::Device { .. });
@@ -471,8 +474,39 @@ async fn start_stream(
         // its end, and `finish_session` clears the stop flag on completion.
         let app2 = app.clone();
         let stop2 = stop.clone();
+        // Speaker labels are made here, from a copy of the same audio, because the server
+        // only ever sends words back — never a voice. The copy is only worth taking when the
+        // endpoint times its sentences by the audio we sent (see `span_is_audio_clock`).
+        let listener = realtime::span_is_audio_clock(settings.protocol)
+            .then(|| speakers::cloud::start(&app, &settings, stop.clone()))
+            .flatten();
+        let audio = match listener {
+            None => rx,
+            Some(spk_tx) => {
+                let (onward_tx, onward_rx) = tokio::sync::mpsc::channel::<Vec<i16>>(64);
+                let rate = settings.sample_rate();
+                let watching = stop.clone();
+                tauri::async_runtime::spawn(async move {
+                    let mut sent: u64 = 0;
+                    while let Some(chunk) = rx.recv().await {
+                        let start_ms = sent * 1_000 / rate as u64;
+                        sent += chunk.len() as u64;
+                        // Never hold up the microphone for the sake of a label: a full queue
+                        // means the local listener is behind, so this window is skipped.
+                        let _ = spk_tx.try_send(speakers::cloud::SpkChunk {
+                            start_ms,
+                            samples: chunk.clone(),
+                        });
+                        if onward_tx.send(chunk).await.is_err() || watching.load(std::sync::atomic::Ordering::Relaxed) {
+                            break;
+                        }
+                    }
+                });
+                onward_rx
+            }
+        };
         *state.task.lock().unwrap() = Some(tauri::async_runtime::spawn(async move {
-            realtime::run(app, settings, rx, stop, player).await;
+            realtime::run(app, settings, audio, stop, player).await;
             finish_session(&app2, &stop2);
         }));
     }

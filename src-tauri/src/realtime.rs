@@ -19,7 +19,7 @@ use tokio::sync::Notify;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::config::Settings;
+use crate::config::{Protocol, Settings};
 use crate::player::Player;
 use crate::resample::chunk_samples;
 
@@ -96,11 +96,58 @@ impl Span {
     }
 }
 
-pub fn emit(app: &AppHandle, ev: Event) {
+pub fn emit(app: &AppHandle, mut ev: Event) {
     if let Some(state) = app.try_state::<crate::AppState>() {
         if let Ok(mut health) = state.health.lock() { health.event(ev.kind, &ev.text); }
+        label_from_cloud(&state, &mut ev);
     }
     let _ = app.emit(EVENT, ev);
+}
+
+/// How much a server's sentence boundary may sit outside a locally-heard window and still
+/// be the same speech. The two are cut by different VADs on the same clock.
+const LABEL_TOLERANCE_MS: u64 = 800;
+
+/// Put a locally-heard voice on a sentence the server placed by time. Nothing happens when
+/// the session is not listening (`cloud_labels` is only filled for endpoints whose span is an
+/// audio clock — see `span_is_audio_clock`), when the event has no span, or when no window
+/// reaches it.
+fn label_from_cloud(state: &tauri::State<'_, crate::AppState>, ev: &mut Event) {
+    let (Some(start), Some(end)) = (ev.span.start_ms, ev.span.end_ms) else { return };
+    let Ok(labels) = state.cloud_labels.lock() else { return };
+    if labels.is_empty() {
+        return;
+    }
+    let Some(found) = crate::speakers::span_match::pick(&labels, start, end, LABEL_TOLERANCE_MS)
+    else { return };
+    // A name the user gave this session wins over the anonymous label the engine chose.
+    let named = state
+        .speaker_names
+        .lock()
+        .ok()
+        .and_then(|names| names.get(&found.label).cloned());
+    ev.speaker = named.unwrap_or_else(|| found.label.to_owned());
+    ev.speaker_segment = (found.segment_id > 0).then_some(found.segment_id);
+}
+
+/// Whether an endpoint's transcript span is the input-audio clock — milliseconds of audio
+/// since the session opened, the same clock the app counts while it sends. Speaker labels are
+/// placed on that clock, so a span on any other clock would name the wrong person.
+///
+/// - `Openai`: `true`. `input_audio_buffer.speech_started`/`_stopped` carry `audio_start_ms`
+///   and `audio_end_ms`, defined as milliseconds of received audio; its newer bare stream
+///   times rows with `elapsed_ms`, the same measure.
+/// - `Qwen35`/`Qwen38`: `false`. Its transcript deltas carry no timing of their own — the
+///   shared bare-stream code reads `elapsed_ms` only when a server happens to send it — so a
+///   span is at best the app's own guess about when a row closed.
+/// - `Gemini`: `false`. Its `serverContent` transcripts carry no timing at all; every span
+///   reaching this path would be empty.
+/// - `Volc`: `false`. `start_time`/`end_time` arrive on its subtitle frames and pair sentences
+///   reliably, but they are the server's own sentence stamps, not counted from the audio the
+///   app sent.
+/// - `Baidu`: `false`. Its frames carry no span; the app times the rows as they arrive.
+pub fn span_is_audio_clock(protocol: Protocol) -> bool {
+    matches!(protocol, Protocol::Openai)
 }
 
 /// Status / error / progress notices, which carry nothing but a string.
@@ -1232,6 +1279,17 @@ mod tests {
         assert!(take_audio(&mut json!({ "setupComplete": {} })).is_none());
     }
 
+
+    #[test]
+    fn only_an_endpoint_timed_from_the_sent_audio_can_carry_a_voice() {
+        use crate::config::Protocol;
+        assert!(span_is_audio_clock(Protocol::Openai));
+        assert!(!span_is_audio_clock(Protocol::Volc));
+        assert!(!span_is_audio_clock(Protocol::Gemini));
+        assert!(!span_is_audio_clock(Protocol::Qwen35));
+        assert!(!span_is_audio_clock(Protocol::Qwen38));
+        assert!(!span_is_audio_clock(Protocol::Baidu));
+    }
 
     #[test]
     fn a_span_reaches_the_frontend_as_flat_start_and_end() {
