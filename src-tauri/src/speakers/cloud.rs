@@ -118,13 +118,20 @@ fn listen(app: &AppHandle, settings: &Settings, rx: Receiver<SpkChunk>, stop: Ar
             .lock()
             .map(|mut table| table.push(&label, window_start, end_ms, heard.clone(), end_ms))
             .unwrap_or(0);
+        let side = window_side(&state.sides.lock().unwrap(), window_start, end_ms);
         if let Ok(mut labels) = state.cloud_labels.lock() {
-            labels.push(SpeakerLabel { start_ms: window_start, end_ms, label, segment_id });
+            labels.push(SpeakerLabel { start_ms: window_start, end_ms, label, segment_id, side });
             if labels.len() > MAX_LABELS {
                 labels.remove(0);
             }
         }
     }
+}
+
+/// Which capture path carried this window, for a line that wants to say 這側 / 遠端. `None`
+/// when the session has only one path, when both are silent, or when both are talking.
+fn window_side(sides: &crate::audio::mix::Sides, start_ms: u64, end_ms: u64) -> Option<String> {
+    sides.side_of(start_ms, end_ms).map(|side| crate::audio::mix::side_key(side).to_owned())
 }
 
 /// How long a buffer of 16 kHz samples is, in milliseconds.
@@ -138,4 +145,24 @@ fn ms_of_i16(samples: &[i16]) -> u64 {
 
 fn say(app: &AppHandle, reason: &str) {
     crate::realtime::note(app, "warn", format!("講者辨識未啟動：{reason}"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::window_side;
+    use crate::audio::mix::Sides;
+
+    /// Two paths, one carrying the far end: the window's mark has to come from the timeline,
+    /// not from whatever the mixed stream happens to look like.
+    #[test]
+    fn a_window_is_marked_by_the_path_that_carried_it() {
+        let mut sides = Sides::new(10);
+        let near = vec![20i16; 1_600];
+        let far = vec![4_000i16; 1_600];
+        sides.push(0, &near, &far);
+        sides.push(100, &near.clone(), &far.clone());
+        assert_eq!(window_side(&sides, 0, 200).as_deref(), Some("far"));
+        // Nothing on the timeline at all: a single-path session stays unmarked.
+        assert_eq!(window_side(&Sides::new(10), 0, 200), None);
+    }
 }

@@ -117,7 +117,7 @@ const LABEL_TOLERANCE_MS: u64 = 800;
 /// the session is not listening (`cloud_labels` is only filled for endpoints whose span is an
 /// audio clock — see `span_is_audio_clock`), when the event has no span, or when no window
 /// reaches it.
-fn label_from_cloud(state: &tauri::State<'_, crate::AppState>, ev: &mut Event) {
+fn label_from_cloud(state: &crate::AppState, ev: &mut Event) {
     let (Some(start), Some(end)) = (ev.span.start_ms, ev.span.end_ms) else { return };
     let Ok(labels) = state.cloud_labels.lock() else { return };
     if labels.is_empty() {
@@ -133,6 +133,7 @@ fn label_from_cloud(state: &tauri::State<'_, crate::AppState>, ev: &mut Event) {
         .and_then(|names| names.get(&found.label).cloned());
     ev.speaker = named.unwrap_or_else(|| found.label.to_owned());
     ev.speaker_segment = (found.segment_id > 0).then_some(found.segment_id);
+    ev.side = found.side.clone();
 }
 
 /// Whether an endpoint's transcript span is the input-audio clock — milliseconds of audio
@@ -1284,6 +1285,42 @@ mod tests {
         assert!(take_audio(&mut json!({ "setupComplete": {} })).is_none());
     }
 
+
+    /// A server sentence keeps the capture path of the window it matched, so a cloud line can
+    /// say 這側 / 遠端 as well as who spoke.
+    #[test]
+    fn a_cloud_line_takes_the_side_of_the_window_it_matched() {
+        let state = crate::AppState::default();
+        state.cloud_labels.lock().unwrap().push(crate::speakers::span_match::SpeakerLabel {
+            start_ms: 0,
+            end_ms: 1_000,
+            label: "王總".into(),
+            segment_id: 3,
+            side: Some("far".into()),
+        });
+        let mut ev = Event { kind: "source", span: Span::new(Some(200), Some(900)), ..Default::default() };
+        label_from_cloud(&state, &mut ev);
+        assert_eq!(ev.speaker, "王總");
+        assert_eq!(ev.speaker_segment, Some(3));
+        assert_eq!(ev.side.as_deref(), Some("far"));
+    }
+
+    /// A window neither path carried leaves the line untagged rather than guessing.
+    #[test]
+    fn a_line_with_no_side_behind_it_stays_untagged() {
+        let state = crate::AppState::default();
+        state.cloud_labels.lock().unwrap().push(crate::speakers::span_match::SpeakerLabel {
+            start_ms: 0,
+            end_ms: 1_000,
+            label: "王總".into(),
+            segment_id: 0,
+            side: None,
+        });
+        let mut ev = Event { kind: "source", span: Span::new(Some(200), Some(900)), ..Default::default() };
+        label_from_cloud(&state, &mut ev);
+        assert_eq!(ev.speaker, "王總");
+        assert_eq!(ev.side, None);
+    }
 
     #[test]
     fn only_an_endpoint_timed_from_the_sent_audio_can_carry_a_voice() {

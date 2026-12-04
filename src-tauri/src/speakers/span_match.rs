@@ -15,6 +15,10 @@ pub struct SpeakerLabel {
     /// label can also be clicked to name or re-name the voice behind it. 0 when the window
     /// was too old to keep.
     pub segment_id: u64,
+    /// Which capture path this window came from - `"near"` for the microphone, `"far"` for the
+    /// machine's own output. `None` when the session has one path or the window cannot be
+    /// attributed. A server sentence that takes this label takes the mark with it.
+    pub side: Option<String>,
 }
 
 /// The label whose window overlaps the line the most, or the nearest one when the line falls
@@ -62,7 +66,7 @@ mod tests {
     use super::*;
 
     fn label(start_ms: u64, end_ms: u64, who: &str) -> SpeakerLabel {
-        SpeakerLabel { start_ms, end_ms, label: who.into(), segment_id: 0 }
+        SpeakerLabel { start_ms, end_ms, label: who.into(), segment_id: 0, side: None }
     }
 
     #[test]
@@ -82,7 +86,7 @@ mod tests {
     /// A caller that needs the audio, not just the name, gets the whole label.
     #[test]
     fn the_winner_can_be_taken_whole_with_its_segment() {
-        let labels = [SpeakerLabel { start_ms: 0, end_ms: 1_000, label: "王總".into(), segment_id: 7 }];
+        let labels = [SpeakerLabel { start_ms: 0, end_ms: 1_000, label: "王總".into(), segment_id: 7, side: None }];
         let found = pick(&labels, 900, 1_400, 800).unwrap();
         assert_eq!(found.label, "王總");
         assert_eq!(found.segment_id, 7);
