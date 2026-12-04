@@ -387,6 +387,80 @@ pub fn run_paths(
     out
 }
 
+/// Take the side timeline. A poisoned timeline only says a mixer thread died earlier; the
+/// level meter asks for it sixty times a second on the interface thread and must keep
+/// answering rather than take the app down with the thread that failed.
+pub(crate) fn side_timeline(
+    sides: &Arc<std::sync::Mutex<mix::Sides>>,
+) -> std::sync::MutexGuard<'_, mix::Sides> {
+    sides.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Wait on both queues, pair what arrives, and hand the model one stream until both paths have
+/// closed. A path that ends is answered with silence inside `run_paths`, so the surviving one
+/// keeps going.
+pub(crate) async fn pump_paths(
+    mic_rx: &mut tokio::sync::mpsc::Receiver<Vec<i16>>,
+    sys_rx: &mut tokio::sync::mpsc::Receiver<Vec<i16>>,
+    mixer: &mut mix::Mixer,
+    sides: &Arc<std::sync::Mutex<mix::Sides>>,
+    level: &InputLevel,
+    tx: &Sender<Vec<i16>>,
+    dropped: &Arc<AtomicU64>,
+    on_chunk: &mut dyn FnMut(&mix::MixedChunk),
+) {
+    let (mut mic_open, mut sys_open) = (true, true);
+    while mic_open || sys_open {
+        let event = if mic_open && sys_open {
+            tokio::select! {
+                chunk = mic_rx.recv() => match chunk {
+                    Some(chunk) => PathEvent::Mic(chunk),
+                    None => { mic_open = false; PathEvent::MicEnded }
+                },
+                chunk = sys_rx.recv() => match chunk {
+                    Some(chunk) => PathEvent::Sys(chunk),
+                    None => { sys_open = false; PathEvent::SysEnded }
+                },
+            }
+        } else if mic_open {
+            match mic_rx.recv().await {
+                Some(chunk) => PathEvent::Mic(chunk),
+                None => { mic_open = false; PathEvent::MicEnded }
+            }
+        } else {
+            match sys_rx.recv().await {
+                Some(chunk) => PathEvent::Sys(chunk),
+                None => { sys_open = false; PathEvent::SysEnded }
+            }
+        };
+        let ended = matches!(event, PathEvent::MicEnded | PathEvent::SysEnded);
+        // One arrival per call: the mixer is what keeps a closed path in step, padding a side
+        // that has fallen behind, so the surviving source stays in rhythm instead of waiting
+        // for a pair that will never come.
+        let events = [event];
+        // The timeline is borrowed only while the pair is made; nothing that can fail runs
+        // while it is held.
+        let paired = {
+            let mut timeline = side_timeline(sides);
+            run_paths(events, mixer, &mut timeline)
+        };
+        for chunk in paired {
+            on_chunk(&chunk);
+            level.store_peak(mix::peak(&chunk.mixed));
+            level.store_rms(mix::rms(&chunk.mixed));
+            // Awaited, never `blocking_send`: this loop already runs inside the runtime, and
+            // tokio kills a thread that tries to borrow it again - which is how a meeting
+            // session took the whole app down.
+            if tx.send(chunk.mixed).await.is_err() {
+                dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        if ended {
+            eprintln!("[audio] one of the two audio sources ended; continuing with the other");
+        }
+    }
+}
+
 /// Bring up both capture paths and hand the model one mixed stream.
 ///
 /// The microphone path never excludes our own voice - it is our voice - while the system path
@@ -468,32 +542,15 @@ pub fn start_mix(
                 None => None,
             };
             let mut mixer = mix::Mixer::new(rate);
-            let (mut mic_open, mut sys_open) = (true, true);
-            while mic_open || sys_open {
-                let event = if mic_open && sys_open {
-                    tokio::select! {
-                        chunk = mic_rx.recv() => match chunk {
-                            Some(chunk) => PathEvent::Mic(chunk),
-                            None => { mic_open = false; PathEvent::MicEnded }
-                        },
-                        chunk = sys_rx.recv() => match chunk {
-                            Some(chunk) => PathEvent::Sys(chunk),
-                            None => { sys_open = false; PathEvent::SysEnded }
-                        },
-                    }
-                } else if mic_open {
-                    match mic_rx.recv().await {
-                        Some(chunk) => PathEvent::Mic(chunk),
-                        None => { mic_open = false; PathEvent::MicEnded }
-                    }
-                } else {
-                    match sys_rx.recv().await {
-                        Some(chunk) => PathEvent::Sys(chunk),
-                        None => { sys_open = false; PathEvent::SysEnded }
-                    }
-                };
-                let ended = matches!(event, PathEvent::MicEnded | PathEvent::SysEnded);
-                for chunk in run_paths([event], &mut mixer, &mut sides.lock().unwrap()) {
+            pump_paths(
+                &mut mic_rx,
+                &mut sys_rx,
+                &mut mixer,
+                &sides,
+                &level,
+                &tx,
+                &dropped,
+                &mut |chunk| {
                     if let Some((tap, _)) = file.as_mut() {
                         let mut frames = Vec::with_capacity(chunk.sys.len() * 2);
                         for (system, microphone) in chunk.sys.iter().zip(chunk.mic.iter()) {
@@ -502,16 +559,9 @@ pub fn start_mix(
                         }
                         tap.feed(&frames);
                     }
-                    level.store_peak(mix::peak(&chunk.mixed));
-                    level.store_rms(mix::rms(&chunk.mixed));
-                    if tx.blocking_send(chunk.mixed).is_err() {
-                        dropped.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-                if ended {
-                    eprintln!("[audio] one of the two audio sources ended; continuing with the other");
-                }
-            }
+                },
+            )
+            .await;
             if let Some((_, finish)) = file {
                 on_recording(finish.complete());
             }
@@ -651,6 +701,111 @@ pub fn read_sides(level: &InputLevel, mic: &InputLevel, speaker: &InputLevel) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The mixer loop waits on both queues, so it runs inside the runtime and has to hand the
+    /// model its chunks the same way. A blocking hand-off there stops the thread where it
+    /// stands - and it is holding the side timeline at that moment, which is the thing the
+    /// level meter reads sixty times a second.
+    #[test]
+    fn both_paths_keep_reaching_the_model_from_inside_the_runtime() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let (mic_tx, mut mic_rx) = tokio::sync::mpsc::channel::<Vec<i16>>(8);
+            let (sys_tx, mut sys_rx) = tokio::sync::mpsc::channel::<Vec<i16>>(8);
+            let (tx, mut model_rx) = tokio::sync::mpsc::channel::<Vec<i16>>(64);
+            let sides = Arc::new(std::sync::Mutex::new(mix::Sides::new(10)));
+            let rate = 16_000u32;
+            let spoken = vec![1_000i16; (rate / 10) as usize];
+            let fed = tokio::spawn(async move {
+                for _ in 0..3 {
+                    mic_tx.send(spoken.clone()).await.unwrap();
+                }
+                for _ in 0..3 {
+                    sys_tx.send(spoken.clone()).await.unwrap();
+                }
+            });
+            let mut mixer = mix::Mixer::new(rate);
+            let mut pairs = 0;
+            pump_paths(
+                &mut mic_rx,
+                &mut sys_rx,
+                &mut mixer,
+                &sides,
+                &InputLevel::new(),
+                &tx,
+                &Arc::new(AtomicU64::new(0)),
+                &mut |_| pairs += 1,
+            )
+            .await;
+            drop(mic_rx);
+            drop(sys_rx);
+            fed.await.unwrap();
+            assert!(pairs > 0, "the two paths never reached the model");
+            drop(tx); // the reader below stops only once every sender is gone
+            let mut heard = 0;
+            while model_rx.recv().await.is_some() {
+                heard += 1;
+            }
+            assert_eq!(heard, pairs, "every paired chunk reaches the model");
+            assert!(!sides.is_poisoned(), "the timeline outlives the session intact");
+        });
+    }
+
+    /// The scenario the user reports: one source is unplugged while the meeting runs. The
+    /// mixer pairs by queue, so a closed path has to be answered with silence from then on or
+    /// the surviving source stops reaching the model - and a test that feeds every event in
+    /// one call cannot see that, because the pairing loop is called once per arrival.
+    #[test]
+    fn a_source_unplugged_mid_meeting_keps_feeding_the_model() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let (mic_tx, mut mic_rx) = tokio::sync::mpsc::channel::<Vec<i16>>(8);
+            let (sys_tx, mut sys_rx) = tokio::sync::mpsc::channel::<Vec<i16>>(8);
+            let (tx, mut model_rx) = tokio::sync::mpsc::channel::<Vec<i16>>(64);
+            let sides = Arc::new(std::sync::Mutex::new(mix::Sides::new(10)));
+            let rate = 16_000u32;
+            let spoken = vec![1_000i16; (rate / 10) as usize];
+            let fed = tokio::spawn(async move {
+                for _ in 0..2 {
+                    mic_tx.send(spoken.clone()).await.unwrap();
+                }
+                drop(mic_tx); // the microphone is unplugged here
+                for _ in 0..4 {
+                    sys_tx.send(spoken.clone()).await.unwrap();
+                }
+            });
+            let mut mixer = mix::Mixer::new(rate);
+            let mut pairs = 0;
+            pump_paths(
+                &mut mic_rx,
+                &mut sys_rx,
+                &mut mixer,
+                &sides,
+                &InputLevel::new(),
+                &tx,
+                &Arc::new(AtomicU64::new(0)),
+                &mut |_| pairs += 1,
+            )
+            .await;
+            fed.await.unwrap();
+            // Two real pairs while both were live, then the far end on its own: what must not
+            // happen is the queue behind the unplugged microphone going silent.
+            assert!(pairs >= 4, "the far end stopped after the microphone left: {pairs} chunks");
+            drop(tx);
+            let mut heard = 0;
+            while model_rx.recv().await.is_some() {
+                heard += 1;
+            }
+            assert_eq!(heard, pairs);
+            assert_eq!(sides.lock().unwrap().side_of(300, 400), Some(mix::Side::Far), "the surviving path still owns its windows");
+        });
+    }
 
     /// One bar is enough while one path runs. A meeting needs to show which side is
     /// silent, so a mixed session also reports the microphone and the machine's own output

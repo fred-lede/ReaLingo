@@ -252,7 +252,7 @@ fn default_device(loopback: bool) -> Option<String> {
 fn input_level(state: State<AppState>) -> audio::InputLevels {
     // The side timeline is filled by the mixer and nothing else, so it says whether this
     // session runs two capture paths without the session having to announce it.
-    if state.sides.lock().unwrap().is_empty() {
+    if audio::side_timeline(&state.sides).is_empty() {
         audio::read_levels(&state.level)
     } else {
         audio::read_sides(&state.level, &state.level_mic, &state.level_sys)
@@ -373,7 +373,7 @@ async fn start_stream(
     state.cloud_labels.lock().unwrap().clear();
     // Same for the side timeline: a line from the last session must not decide which side a
     // window of this one is attributed to.
-    *state.sides.lock().unwrap() = audio::mix::Sides::default();
+    *audio::side_timeline(&state.sides) = audio::mix::Sides::default();
     realtime::note(&app, "status", "connecting");
     realtime::note(&app, "phase", "capture");
 
