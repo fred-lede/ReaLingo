@@ -37,6 +37,10 @@ pub struct AppState {
     capture: Mutex<Option<(Arc<AtomicBool>, std::thread::JoinHandle<()>)>>,
     exiting: AtomicBool,
     level: audio::InputLevel,
+    /// The microphone path's own level, and the system audio path's, while both run. The
+    /// session meter above them reads the mix; these two say which half is not coming through.
+    level_mic: audio::InputLevel,
+    level_sys: audio::InputLevel,
     task: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
     health: Mutex<SessionHealth>,
     #[cfg(any(target_os = "macos", windows))]
@@ -246,7 +250,13 @@ fn default_device(loopback: bool) -> Option<String> {
 
 #[tauri::command]
 fn input_level(state: State<AppState>) -> audio::InputLevels {
-    audio::read_levels(&state.level)
+    // The side timeline is filled by the mixer and nothing else, so it says whether this
+    // session runs two capture paths without the session having to announce it.
+    if state.sides.lock().unwrap().is_empty() {
+        audio::read_levels(&state.level)
+    } else {
+        audio::read_sides(&state.level, &state.level_mic, &state.level_sys)
+    }
 }
 
 fn recordings_dir(app: AppHandle) -> Result<String, String> {
@@ -469,7 +479,7 @@ async fn start_stream(
             let recording_name = recording_path.as_ref().and_then(|path| path.file_name())
                 .map(|name| name.to_string_lossy().into_owned());
             let app_recording = app.clone();
-            let capture = audio::start_mix(&mic_id, &sys_id, settings.sample_rate(), tx, state.level.clone(), dropped.clone(), stop.clone(), settings.speak, state.sides.clone(), recording_path,
+            let capture = audio::start_mix(&mic_id, &sys_id, settings.sample_rate(), tx, state.level.clone(), state.level_mic.clone(), state.level_sys.clone(), dropped.clone(), stop.clone(), settings.speak, state.sides.clone(), recording_path,
                 move |result| {
                     let event = match result {
                         Ok(path) => serde_json::json!({ "status": "saved", "file": path.file_name().unwrap_or_default().to_string_lossy() }),
@@ -618,6 +628,8 @@ fn request_stop(state: &State<AppState>) {
         join_capture(state, &stop);
     }
     state.level.reset();
+    state.level_mic.reset();
+    state.level_sys.reset();
 }
 
 fn join_capture(state: &AppState, stop: &Arc<AtomicBool>) {
@@ -638,6 +650,8 @@ pub(crate) fn request_exit(app: &AppHandle) {
         stop.store(true, Ordering::Relaxed);
         join_capture(&state, &stop);
         state.level.reset();
+        state.level_mic.reset();
+        state.level_sys.reset();
     } else {
         finish_shutdown(app, &state);
     }

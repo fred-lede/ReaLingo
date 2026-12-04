@@ -129,7 +129,9 @@ export function useSession(rememberSource = true) {
 
   /** Samples the input meter while a session runs; 0 otherwise, so the bar rests. */
   async function pollLevel() {
-    level.value = isRunning() ? await invoke<number>("input_level") : 0;
+    // The command answers peak and rms. Reading it as a number left the bar at NaN, which
+    // is why the phone never showed a level and never warned about a muted microphone.
+    level.value = isRunning() ? (await invoke<{ peak: number; rms: number }>("input_level")).peak : 0;
   }
 
   /* ---------- model / languages ---------- */

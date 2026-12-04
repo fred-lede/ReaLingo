@@ -29,7 +29,7 @@ import { check, checkUpdateAtStartup, openHome } from "../core/update";
 import type { BackendStatus } from "../core/local-diagnostics";
 import { localBackendsReady } from "../core/local-diagnostics";
 import { activeKey, settings, initSettings, resolvedTheme, SUB_SIZE, type SubAlign, type SubMode, type SubtitleStyle } from "../core/store";
-import { isInputTooQuiet } from "../core/input-level";
+import { bar, isInputTooQuiet, sideLevels, type SideLevels } from "../core/input-level";
 import {
   current,
   clearStream,
@@ -103,6 +103,8 @@ const recordingState = ref<"idle" | "recording" | "saved" | "error">("idle");
 const recordingFile = ref("");
 const recordingError = ref("");
 const level = ref(0);
+/** The microphone path and the system path, while a session listens to both. */
+const paths = ref<SideLevels | null>(null);
 /** The smoothed RMS of the input: what the remote service will actually hear. */
 const inputRms = ref(0);
 /** What the host OS can do; decides whether the "system audio" tab has real devices. */
@@ -616,11 +618,13 @@ onMounted(async () => {
     if (!isRunning()) {
       level.value = 0;
       inputRms.value = 0;
+      paths.value = null;
       return;
     }
-    const levels = await invoke<{ peak: number; rms: number }>("input_level");
+    const levels = await invoke<{ peak: number; rms: number; near?: number; far?: number }>("input_level");
     level.value = levels.peak;
     inputRms.value = levels.rms;
+    paths.value = sideLevels(levels);
   }, 60);
 });
 
@@ -770,7 +774,13 @@ watch([lines, current], async () => {
                 </button>
               </div>
               <div class="meter" :title="t('level')">
-                <i :style="{ transform: `scaleX(${Math.min(1, level * 1.6)})` }" />
+                <i :style="{ transform: bar(level) }" />
+              </div>
+              <div v-if="paths" class="sides">
+                <span class="slabel">{{ t("sideNear") }}</span>
+                <span class="meter side"><i :style="{ transform: bar(paths.near) }" /></span>
+                <span class="slabel">{{ t("sideFar") }}</span>
+                <span class="meter side"><i :style="{ transform: bar(paths.far) }" /></span>
               </div>
               <p v-if="inputTooQuiet" class="hint">{{ t("inputTooQuiet") }}</p>
               <p v-if="sourceKind === 'mix'" class="hint">{{ t("srcMixHint") }}</p>
@@ -1217,6 +1227,12 @@ watch([lines, current], async () => {
   transform: scaleX(0);
   transition: transform 0.08s linear;
 }
+
+/* A meeting on both capture paths says which half is not coming through: each path is read
+   before the mixer balances it, so a silent microphone is not hidden by a loud far end. */
+.sides { display: flex; align-items: center; gap: 6px; margin-top: 6px; }
+.slabel { font-size: 10.5px; color: var(--ink-3); }
+.meter.side { flex: 1; height: 4px; }
 
 .drop { height: 64px; border-style: dashed; border-width: 1.5px; font-weight: 500; }
 .fname { font-weight: 600; word-break: break-all; }

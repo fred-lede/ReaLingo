@@ -404,6 +404,8 @@ pub fn start_mix(
     rate: u32,
     tx: Sender<Vec<i16>>,
     level: InputLevel,
+    mic_level: InputLevel,
+    sys_level: InputLevel,
     dropped: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     exclude_self: bool,
@@ -413,12 +415,11 @@ pub fn start_mix(
 ) -> Result<Option<std::thread::JoinHandle<()>>> {
     let (mic_tx, mut mic_rx) = tokio::sync::mpsc::channel::<Vec<i16>>(32);
     let (sys_tx, mut sys_rx) = tokio::sync::mpsc::channel::<Vec<i16>>(32);
-    let meter = InputLevel::default();
     let mic_path = match start(
         mic_id,
         rate,
         mic_tx,
-        meter.clone(),
+        mic_level,
         dropped.clone(),
         stop.clone(),
         false,
@@ -435,7 +436,7 @@ pub fn start_mix(
         sys_id,
         rate,
         sys_tx,
-        meter,
+        sys_level,
         dropped.clone(),
         stop.clone(),
         exclude_self,
@@ -619,20 +620,60 @@ impl Pipe {
 }
 
 /// The peak and the smoothed RMS of the input, for the meter and the low-level warning.
+/// The two side readings are filled only when a meeting is running on both capture paths:
+/// each is that path's own peak, taken before the mixer balanced it, which is what makes a
+/// microphone too far away a different problem from a far end too loud.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InputLevels {
     pub peak: f32,
     pub rms: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub near: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub far: Option<f32>,
 }
 
 pub fn read_levels(level: &InputLevel) -> InputLevels {
-    InputLevels { peak: level.peak(), rms: level.rms() }
+    InputLevels { peak: level.peak(), rms: level.rms(), near: None, far: None }
+}
+
+/// The same totals plus the two capture paths, for a session that is hearing both.
+pub fn read_sides(level: &InputLevel, mic: &InputLevel, speaker: &InputLevel) -> InputLevels {
+    InputLevels {
+        peak: level.peak(),
+        rms: level.rms(),
+        near: Some(mic.peak()),
+        far: Some(speaker.peak()),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One bar is enough while one path runs. A meeting needs to show which side is
+    /// silent, so a mixed session also reports the microphone and the machine's own output
+    /// separately - each read before the two are balanced and summed, which is what makes
+    /// a quiet microphone and a loud teammate visible as different problems.
+    #[test]
+    fn a_meeting_reports_both_paths_and_a_single_source_does_not() {
+        let mixed = InputLevel::new();
+        let mic = InputLevel::new();
+        let speaker = InputLevel::new();
+        mixed.store_peak(0.9);
+        mixed.store_rms(0.2);
+        mic.store_peak(0.3);
+        speaker.store_peak(0.8);
+
+        let one = read_levels(&mixed);
+        assert_eq!(one.peak, 0.9);
+        assert_eq!((one.near, one.far), (None, None), "one path has nothing to split");
+
+        let two = read_sides(&mixed, &mic, &speaker);
+        assert_eq!((two.peak, two.rms), (one.peak, one.rms), "the total stays the total");
+        assert_eq!((two.near, two.far), (Some(0.3), Some(0.8)));
+    }
 
     /// One chunk per paired 100 ms, both paths kept: the session hears the sum while the
     /// side timeline and the recording still get the two originals.
