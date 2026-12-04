@@ -129,7 +129,7 @@ impl Roster {
         let temp = dir.join("index.json.tmp");
         let text = serde_json::to_string_pretty(self).map_err(|err| err.to_string())?;
         std::fs::write(&temp, text).map_err(|err| format!("{}: {err}", temp.display()))?;
-        std::fs::rename(&temp, &path).map_err(|err| format!("{}: {err}", path.display()))
+        crate::atomic::replace(&temp, &path)
     }
 
     pub fn find(&self, name: &str) -> Option<&SpeakerProfile> {

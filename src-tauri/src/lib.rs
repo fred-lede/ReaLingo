@@ -1,3 +1,4 @@
+mod atomic;
 mod audio;
 pub mod config;
 pub mod decode;

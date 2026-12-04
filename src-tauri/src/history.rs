@@ -162,7 +162,7 @@ fn set_first_line(dir: &std::path::Path, id: &str, update: impl FnOnce(&mut Meta
     // Same rewrite as the roster index: a crash halfway through must not leave a session unreadable.
     let tmp = dir.join(format!("{id}.jsonl.tmp"));
     fs::write(&tmp, out).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    fs::rename(&tmp, &file).map_err(|e| format!("{}: {e}", file.display()))
+    crate::atomic::replace(&tmp, &file)
 }
 
 fn set_recording(dir: &std::path::Path, id: &str, file: &str) -> Result<(), String> {
