@@ -406,14 +406,16 @@ fn turn_label(
     Some((name, id))
 }
 
-/// The audio to build a voiceprint from, and the side that supplied it. With no side
-/// timeline - a single-source session - the window is used exactly as it arrived.
-fn label_source(sides: &Sides, start_ms: u64, end_ms: u64, window: &[f32]) -> (Vec<f32>, Option<Side>) {
-    // A single-source session has no timeline at all: the window is what it is.
-    if sides.is_empty() {
-        return (window.to_vec(), None);
-    }
-    let Some(side) = sides.side_of(start_ms, end_ms) else {
+/// The audio to build a voiceprint from, and the side that supplied it.
+///
+/// `heard` is the path the frame arrived on, which is firmer evidence than any comparison
+/// made afterwards: in a meeting the louder path is often the loudspeaker the microphone is
+/// hearing, and guessing from loudness then measured the far end's leak as the near voice.
+/// With no path on the frame - an audio file, a cloud stream, a mixed meeting - the loudness
+/// timeline is the only evidence there is, and with no timeline either the window is used
+/// exactly as it arrived.
+fn label_source(sides: &Sides, heard: Option<Side>, start_ms: u64, end_ms: u64, window: &[f32]) -> (Vec<f32>, Option<Side>) {
+    let Some(side) = heard.or_else(|| sides.side_of(start_ms, end_ms)) else {
         return (window.to_vec(), None);
     };
     let audio = sides
@@ -552,8 +554,11 @@ impl Paths {
     }
 
     /// Every pipeline, so the session's last words are flushed from each of them.
-    fn each(&mut self) -> impl Iterator<Item = &mut WindowPipes> {
-        self.sides.iter_mut().map(|(_, pipes)| pipes).chain(std::iter::once(&mut self.one))
+    fn each(&mut self) -> impl Iterator<Item = (Option<Side>, &mut WindowPipes)> {
+        self.sides
+            .iter_mut()
+            .map(|(side, pipes)| (Some(*side), pipes))
+            .chain(std::iter::once((None, &mut self.one)))
     }
 }
 
@@ -743,6 +748,7 @@ impl LocalSession {
                         matcher,
                         group_tx,
                         window,
+                        side,
                         hop,
                         force,
                         &mut pipes.committed_until_ms,
@@ -763,7 +769,7 @@ impl LocalSession {
         }
         // Whatever every pipeline still holds has to reach the model before the session ends -
         // the microphone's last sentence and the loudspeaker's are both still owed.
-        for pipes in paths.each() {
+        for (heard, pipes) in paths.each() {
             let Some(window) = pipes.segmenter.flush() else { continue };
             if vad_decision(&mut pipes.vad, app, &window.samples) == VadDecision::Silence {
                 continue;
@@ -775,6 +781,7 @@ impl LocalSession {
                 matcher,
                 group_tx,
                 window,
+                heard,
                 hop,
                 true,
                 &mut pipes.committed_until_ms,
@@ -921,6 +928,7 @@ impl LocalSession {
         matcher: &GlossaryMatcher,
         group_tx: &Sender<GroupMessage>,
         window: TranscriptionWindow,
+        heard: Option<Side>,
         hop: usize,
         force: bool,
         committed_until_ms: &mut i64,
@@ -945,6 +953,7 @@ impl LocalSession {
         // microphone cannot become a second person in the room.
         let (voiceprint, side) = label_source(
             &sides.lock().unwrap(),
+            heard,
             window.offset_ms as u64,
             window_end_ms as u64,
             &window.samples,
@@ -1147,7 +1156,7 @@ mod tests {
         paths.pipes_for(Some(Side::Far)).segmenter.push(&vec![-8_000i16; RATE / 2], HOP);
         paths.pipes_for(None).segmenter.push(&vec![1_000i16; RATE / 2], HOP);
         let mut flushed = 0;
-        paths.each().for_each(|pipes| {
+        paths.each().for_each(|(_, pipes)| {
             if pipes.segmenter.flush().is_some() {
                 flushed += 1;
             }
@@ -1248,7 +1257,7 @@ mod tests {
         sides.push(0, &loud, &quiet);
         sides.push(100, &loud, &quiet);
         let window = vec![0.02f32; 3_200];
-        let (audio, side) = label_source(&sides, 0, 200, &window);
+        let (audio, side) = label_source(&sides, None, 0, 200, &window);
         assert_eq!(side, Some(Side::Near), "the room path carried the voice");
         assert_eq!(audio.len(), 3_200, "the window is filled from that path");
         assert!(
@@ -1257,13 +1266,41 @@ mod tests {
         );
     }
 
+    /// In a dual meeting the frame knows which path carried it. That beats comparing the two
+    /// paths' loudness after the fact, which is what made a quiet voice look like the
+    /// loudspeaker's: the microphone's own audio is what a voiceprint should be built from.
+    #[test]
+    fn the_path_the_audio_came_from_beats_the_loudness_guess() {
+        use crate::audio::mix::{Side, Sides};
+        let mut sides = Sides::new(10);
+        // The loudspeaker is louder, so loudness alone would point at the far side.
+        sides.push(0, &[0i16; 1_600], &[8_000i16; 1_600]);
+        let window = vec![0.5f32; 1_600];
+        let (audio, side) = label_source(&sides, Some(Side::Near), 0, 100, &window);
+        assert_eq!(side, Some(Side::Near));
+        assert!(audio.iter().all(|sample| *sample == 0.0), "asked for the microphone, handed the loudspeaker");
+    }
+
+    /// A file, a cloud stream or a mixed meeting puts no path on the frame, so the loudness
+    /// comparison is still the only evidence there is.
+    #[test]
+    fn without_a_path_on_the_frame_the_loudness_comparison_decides() {
+        use crate::audio::mix::{Side, Sides};
+        let mut sides = Sides::new(10);
+        sides.push(0, &[0i16; 1_600], &[8_000i16; 1_600]);
+        let window = vec![0.5f32; 1_600];
+        let (audio, side) = label_source(&sides, None, 0, 100, &window);
+        assert_eq!(side, Some(Side::Far));
+        assert!(audio.iter().all(|sample| (sample * 32_768.0).round() == 8_000.0), "the far path's stored audio was asked for");
+    }
+
     /// Single-source sessions have no side timeline, and must keep behaving exactly as
     /// they did: the window as it arrived, and no side claimed for it.
     #[test]
     fn a_single_source_window_is_labelled_as_it_arrives() {
         use crate::audio::mix::Sides;
         let window = vec![0.25f32; 800];
-        let (audio, side) = label_source(&Sides::new(10), 0, 100, &window);
+        let (audio, side) = label_source(&Sides::new(10), None, 0, 100, &window);
         assert_eq!(audio, window);
         assert_eq!(side, None, "one source has no side to point at");
     }
