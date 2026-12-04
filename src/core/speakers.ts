@@ -53,7 +53,7 @@ export interface AssignResult {
 /** Where a new sample comes from: a chosen stretch of a file, or a live segment by its id. */
 export type SampleSource =
   | { kind: "file"; path: string; startMs: number; endMs: number }
-  | { kind: "segment"; segmentId: number };
+  | { kind: "segment"; segmentId: number; startMs?: number; endMs?: number };
 
 export function listSpeakers(): Promise<SpeakerProfile[]> {
   return invoke("list_speakers");
@@ -89,6 +89,14 @@ export function recordings(): Promise<RecordingFile[]> {
 
 export function playSnippet(sampleId: string): Promise<void> {
   return invoke("play_snippet", { sampleId });
+}
+
+/**
+ * Hear a stretch before saving it as someone's sample. The same source the save would take, so
+ * what plays is what gets kept; `stopSnippet` stops it as well as a roster snippet.
+ */
+export function previewSource(source: SampleSource): Promise<void> {
+  return invoke("preview_source", { source });
 }
 
 export function stopSnippet(): Promise<void> {

@@ -88,3 +88,24 @@ test("history learns the recording name and the name mapping", () => {
   const app = readFileSync(new URL("../src/desktop/App.vue", import.meta.url), "utf8");
   assert.match(app, /setSessionRecording\(/);
 });
+
+// The crop sheet has to let the user hear the stretch before keeping it, and what plays must be
+// the audio the save would write — one command serves both.
+test("the crop sheet plays the stretch it is about to keep", () => {
+  const picker = readFileSync(new URL("../src/desktop/components/SpeakerPicker.vue", import.meta.url), "utf8");
+  assert.match(picker, /previewSource\(heard\)/);
+  // Nothing chosen yet still plays: the whole stretch, not an empty one.
+  assert.match(picker, /fileSource\(0, durationMs\.value\)/);
+  // And what plays is what the save writes: both come from the same chosen range.
+  assert.match(picker, /saveSpeakerSample\(who\.value, pickedSource\(\), settings\)/);
+  assert.match(picker, /t\("speakerPlay"\)/);
+  assert.match(picker, /t\("speakerStop"\)/);
+  // Leaving the sheet must not leave a voice playing.
+  assert.match(picker, /onUnmounted\(\(\) => \{[\s\S]*?stopSnippet\(\)/);
+
+  const core = readFileSync(new URL("../src/core/speakers.ts", import.meta.url), "utf8");
+  assert.match(core, /invoke\("preview_source", \{ source \}\)/);
+
+  const rust = readFileSync(new URL("../src-tauri/src/lib.rs", import.meta.url), "utf8");
+  assert.match(rust, /speakers::commands::preview_source/);
+});

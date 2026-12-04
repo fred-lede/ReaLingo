@@ -178,6 +178,45 @@ fn assign(
     Ok(AssignResult { name, profile: Some(profile), relabeled: ids })
 }
 
+/// The audio one source points at, cropped and resampled to the roster's sample rate.
+/// `save_sample` writes what this returns and `preview_source` plays it, so hearing a choice and
+/// keeping it are the same answer rather than two readings of the same range.
+fn source_clip(
+    segments: &std::sync::Mutex<crate::speakers::segments::SegmentTable>,
+    source: SampleSource,
+) -> Result<(Vec<i16>, u64, u64, String), String> {
+    match source {
+        SampleSource::File { path, start_ms, end_ms } => {
+            let all = crate::decode::decode_file(Path::new(&path), EMBED_RATE)?;
+            let cut = crop_ms(&all, EMBED_RATE, start_ms, end_ms);
+            if cut.is_empty() {
+                return Err("選到的時間範圍是空的".to_string());
+            }
+            Ok((cut, start_ms, end_ms, "file".to_string()))
+        }
+        SampleSource::Segment { segment_id, start_ms, end_ms } => {
+            let segment = segments
+                .lock()
+                .map_err(|e| e.to_string())?
+                .get(segment_id)
+                .cloned()
+                .ok_or("那段音訊已經過期，請重新選一段")?;
+            let (from, to) = segment_window(segment.start_ms, segment.end_ms, start_ms, end_ms);
+            let cut = crop_ms(
+                &f32_to_pcm(&segment.samples),
+                EMBED_RATE,
+                // The stored clip begins at the segment, so the crop is measured from there.
+                from - segment.start_ms,
+                to - segment.start_ms,
+            );
+            if cut.is_empty() {
+                return Err("選到的時間範圍是空的".to_string());
+            }
+            Ok((cut, from, to, "segment".to_string()))
+        }
+    }
+}
+
 #[cfg(any(target_os = "macos", windows))]
 fn save_sample(
     app: &AppHandle,
@@ -192,38 +231,7 @@ fn save_sample(
     let model_dir = model_dir(app, settings)?;
     let state = app.state::<AppState>();
 
-    let (pcm, start_ms, end_ms, origin) = match source {
-        SampleSource::File { path, start_ms, end_ms } => {
-            let all = crate::decode::decode_file(Path::new(&path), EMBED_RATE)?;
-            let cut = crop_ms(&all, EMBED_RATE, start_ms, end_ms);
-            if cut.is_empty() {
-                return Err("選到的時間範圍是空的".to_string());
-            }
-            (cut, start_ms, end_ms, "file".to_string())
-        }
-        SampleSource::Segment { segment_id, start_ms, end_ms } => {
-            let segment = state
-                .speaker_segments
-                .lock()
-                .map_err(|e| e.to_string())?
-                .get(segment_id)
-                .cloned()
-                .ok_or("那段音訊已經過期，請重新選一段")?;
-            let (from, to) = segment_window(segment.start_ms, segment.end_ms, start_ms, end_ms);
-            (
-                // The stored clip begins at the segment, so the crop is measured from there.
-                crop_ms(
-                    &f32_to_pcm(&segment.samples),
-                    EMBED_RATE,
-                    from - segment.start_ms,
-                    to - segment.start_ms,
-                ),
-                from,
-                to,
-                "segment".to_string(),
-            )
-        }
-    };
+    let (pcm, start_ms, end_ms, origin) = source_clip(&state.speaker_segments, source)?;
 
     let duration_ms = pcm.len() as u64 * 1000 / EMBED_RATE as u64;
     if duration_ms < MIN_SAMPLE_MS {
@@ -388,6 +396,29 @@ pub fn list_recordings(app: AppHandle) -> Result<Vec<RecordingFile>, String> {
     Ok(files)
 }
 
+/// Hear the stretch before keeping it. This is the same clip `save_speaker_sample` would write,
+/// through the same player as a roster snippet, so one stop control stops either.
+#[tauri::command]
+pub async fn preview_source(app: AppHandle, source: SampleSource) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || preview(&app, source))
+        .await
+        .map_err(|e| format!("previewing the clip failed: {e}"))?
+}
+
+fn preview(app: &AppHandle, source: SampleSource) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let (pcm, ..) = source_clip(&state.speaker_segments, source)?;
+    let mut player = Player::start_with_rate("", EMBED_RATE).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::with_capacity(pcm.len() * 2);
+    for sample in &pcm {
+        bytes.extend_from_slice(&sample.to_le_bytes());
+    }
+    player.push(&bytes);
+    // Held in state: the Player closes its device stream the moment it drops.
+    *state.snippet_player.lock().map_err(|e| e.to_string())? = Some(player);
+    Ok(())
+}
+
 /// Play one snippet back, so the user can hear who they named. Held in state until
 /// `stop_snippet` or the next snippet: the `Player` stops when its sender goes away.
 #[tauri::command]
@@ -459,6 +490,39 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_preview_plays_exactly_the_audio_that_would_be_saved() {
+        // Written by the same writer the roster uses, so the crop is comparable sample for sample.
+        let dir = std::env::temp_dir().join(format!("realingo-clip-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("in.wav");
+        let pcm: Vec<i16> = (0..(EMBED_RATE as i32 * 3)).map(|i| (i % 97) as i16 * 100).collect();
+        wav::write_wav(&file, &pcm, EMBED_RATE).unwrap();
+        let table = std::sync::Mutex::new(crate::speakers::segments::SegmentTable::default());
+        let source = |from: u64, to: u64| SampleSource::File {
+            path: file.to_string_lossy().into_owned(),
+            start_ms: from,
+            end_ms: to,
+        };
+
+        let (cut, from, to, origin) = source_clip(&table, source(1_000, 2_000)).unwrap();
+        assert_eq!((from, to, origin.as_str()), (1_000, 2_000, "file"));
+        assert_eq!(cut.len(), EMBED_RATE as usize);
+        // One off, not one sample off: the WAV round trip rescales by 32767 while the reader
+        // divides by 32768 (see decode's own test), so a sample may read one LSB low. A crop at
+        // the wrong moment would differ by hundreds.
+        let want = &pcm[EMBED_RATE as usize..2 * EMBED_RATE as usize];
+        assert!(
+            cut.iter()
+                .zip(want)
+                .all(|(got, expected)| (*got as i32 - *expected as i32).abs() <= 1)
+        );
+
+        // A stretch with nothing in it is refused, not played as a click of silence.
+        assert!(source_clip(&table, source(500, 500)).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn a_segment_crop_is_clamped_inside_the_window_it_came_from() {

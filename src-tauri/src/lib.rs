@@ -741,6 +741,7 @@ pub fn run() {
             speakers::commands::audio_info,
             speakers::commands::list_recordings,
             speakers::commands::play_snippet,
+            speakers::commands::preview_source,
             speakers::commands::stop_snippet,
             // Naming a speaker from a live segment needs the embedding engine, so it is
             // desktop-only like the session that produced the segment.

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { t } from "../../core/i18n";
@@ -14,10 +14,13 @@ import {
 import {
   audioInfo,
   closeCrop,
+  previewSource,
   recordings,
   saveSpeakerSample,
   segmentInfo,
+  stopSnippet,
   type RecordingFile,
+  type SampleSource,
   type SpeakerProfile,
 } from "../../core/speakers";
 import Sheet from "../../shared/Sheet.vue";
@@ -132,6 +135,8 @@ function msAt(event: PointerEvent): number {
 
 function onDown(event: PointerEvent) {
   if (!durationMs.value) return;
+  // Choosing again makes whatever is playing the wrong audio.
+  if (playing.value) void stopPlay();
   anchor = msAt(event);
   dragging = true;
   drag.value = { startMs: anchor, endMs: anchor };
@@ -160,18 +165,7 @@ async function create() {
   busy.value = true;
   err.value = "";
   try {
-    // A live segment carries the crop as well: named without it, the backend keeps the whole window
-    // and the narrowed selection is thrown away. The ruler here runs from the segment's own start,
-    // so the crop is added back to it.
-    const source = props.segmentId
-      ? {
-          kind: "segment" as const,
-          segmentId: props.segmentId,
-          startMs: segStart.value + range.value.startMs,
-          endMs: segStart.value + range.value.endMs,
-        }
-      : { kind: "file" as const, path: path.value, startMs: range.value.startMs, endMs: range.value.endMs };
-    emit("created", await saveSpeakerSample(who.value, source, settings));
+    emit("created", await saveSpeakerSample(who.value, pickedSource(), settings));
     closeCrop();
   } catch (e) {
     err.value = String(e);
@@ -179,6 +173,61 @@ async function create() {
     busy.value = false;
   }
 }
+
+/**
+ * Where the chosen stretch lives. A live segment carries the crop as well: named without it, the
+ * backend keeps the whole window and the narrowed selection is thrown away. The ruler here runs
+ * from the segment's own start, so the crop is added back to it.
+ */
+function pickedSource(): SampleSource {
+  const picked = range.value ?? { startMs: 0, endMs: 0 };
+  return props.segmentId
+    ? segmentSource(props.segmentId, segStart.value + picked.startMs, segStart.value + picked.endMs)
+    : fileSource(picked.startMs, picked.endMs);
+}
+
+function segmentSource(segmentId: number, startMs: number, endMs: number): SampleSource {
+  return { kind: "segment", segmentId, startMs, endMs };
+}
+
+function fileSource(startMs: number, endMs: number): SampleSource {
+  return { kind: "file", path: path.value, startMs, endMs };
+}
+
+// The preview plays the very audio the 新增講者 button would keep, so it is worth hearing first.
+const playing = ref(false);
+
+async function stopPlay() {
+  if (!playing.value) return;
+  playing.value = false;
+  await stopSnippet();
+}
+
+async function togglePlay() {
+  if (playing.value) {
+    await stopPlay();
+    return;
+  }
+  if (!durationMs.value) return;
+  err.value = "";
+  // Nothing chosen yet: the button simply means "hear this audio", so the whole of it plays.
+  const heard = range.value
+    ? pickedSource()
+    : props.segmentId
+      ? { kind: "segment" as const, segmentId: props.segmentId }
+      : fileSource(0, durationMs.value);
+  try {
+    await previewSource(heard);
+    playing.value = true;
+  } catch (e) {
+    err.value = String(e);
+  }
+}
+
+// A new choice makes the audio that is playing the wrong one.
+onUnmounted(() => {
+  if (playing.value) void stopSnippet();
+});
 
 /** Peaks are 0..1; a 2 px floor keeps a silent stretch visible. */
 function bar(peak: number): string {
@@ -226,6 +275,13 @@ function covered(caption: Caption): boolean {
       <span>{{ range ? formatTime(range.startMs) : "0:00.0" }}</span>
       <span class="len">{{ lengthMs ? `${(lengthMs / 1000).toFixed(1)}s` : "—" }}</span>
       <span>{{ formatTime(durationMs) }}</span>
+    </div>
+
+    <!-- Under the waveform, where the stretch just chosen is being read: hear it before keeping it. -->
+    <div class="row play">
+      <button class="chip" :class="{ on: playing }" :disabled="!durationMs" @click="togglePlay">
+        {{ playing ? t("speakerStop") : t("speakerPlay") }}
+      </button>
     </div>
 
     <p v-if="!props.segmentId && !captions.length" class="hint">{{ t("speakerNoCaptions") }}</p>
@@ -314,6 +370,14 @@ function covered(caption: Caption): boolean {
 }
 .times .len {
   color: var(--ink);
+}
+.play {
+  justify-content: center;
+  margin-top: 8px;
+}
+.play .chip.on {
+  border-color: var(--accent);
+  color: var(--accent);
 }
 .lines {
   max-height: 34vh;
