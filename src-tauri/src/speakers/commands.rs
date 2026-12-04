@@ -187,7 +187,13 @@ fn source_clip(
 ) -> Result<(Vec<i16>, u64, u64, String), String> {
     match source {
         SampleSource::File { path, start_ms, end_ms } => {
-            let all = crate::decode::decode_file(Path::new(&path), EMBED_RATE)?;
+            // Only as far as the crop needs: waiting for a whole hour-long file to decode before
+            // a second of preview is what makes the button feel slow.
+            let all = if end_ms > 0 {
+                crate::decode::decode_upto(Path::new(&path), EMBED_RATE, end_ms)?
+            } else {
+                crate::decode::decode_file(Path::new(&path), EMBED_RATE)?
+            };
             let cut = crop_ms(&all, EMBED_RATE, start_ms, end_ms);
             if cut.is_empty() {
                 return Err("選到的時間範圍是空的".to_string());
@@ -415,7 +421,10 @@ fn preview(app: &AppHandle, source: SampleSource) -> Result<(), String> {
     }
     player.push(&bytes);
     // Held in state: the Player closes its device stream the moment it drops.
-    *state.snippet_player.lock().map_err(|e| e.to_string())? = Some(player);
+    let mut slot = state.snippet_player.lock().map_err(|e| e.to_string())?;
+    if let Some(mut previous) = slot.replace(player) {
+        previous.cancel();
+    }
     Ok(())
 }
 
@@ -439,13 +448,21 @@ pub fn play_snippet(app: AppHandle, state: State<'_, AppState>, sample_id: Strin
         bytes.extend_from_slice(&sample.to_le_bytes());
     }
     player.push(&bytes);
-    *state.snippet_player.lock().map_err(|e| e.to_string())? = Some(player);
+    let mut slot = state.snippet_player.lock().map_err(|e| e.to_string())?;
+    if let Some(mut previous) = slot.replace(player) {
+        previous.cancel();
+    }
     Ok(())
 }
 
 #[tauri::command]
 pub fn stop_snippet(state: State<'_, AppState>) -> Result<(), String> {
-    *state.snippet_player.lock().map_err(|e| e.to_string())? = None;
+    // Cancel first: dropping alone only flags the player closed, and its stream thread keeps
+    // playing whatever is still queued — so 停止 would appear to do nothing until the clip ends.
+    let mut slot = state.snippet_player.lock().map_err(|e| e.to_string())?;
+    if let Some(mut player) = slot.take() {
+        player.cancel();
+    }
     Ok(())
 }
 

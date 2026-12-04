@@ -102,6 +102,17 @@ test("the crop sheet plays the stretch it is about to keep", () => {
   assert.match(picker, /t\("speakerStop"\)/);
   // Leaving the sheet must not leave a voice playing.
   assert.match(picker, /onUnmounted\(\(\) => \{[\s\S]*?stopSnippet\(\)/);
+  // Choosing another file silences what plays, instead of stacking a second voice on it.
+  assert.match(picker, /watch\(path, \(\) => \{[\s\S]{0,80}stopPlay\(\)/);
+
+  const backend = readFileSync(new URL("../src-tauri/src/speakers/commands.rs", import.meta.url), "utf8");
+  // Both play paths discard the previous clip, and 停止 throws away what has not played yet.
+  assert.equal(
+    backend.match(/slot\.replace\(player\)[\s\S]{0,60}cancel\(\)/g)?.length,
+    2,
+    "play_snippet and preview_source must both silence the clip they replace",
+  );
+  assert.match(backend, /slot\.take\(\)[\s\S]{0,60}player\.cancel\(\)/);
 
   const core = readFileSync(new URL("../src/core/speakers.ts", import.meta.url), "utf8");
   assert.match(core, /invoke\("preview_source", \{ source \}\)/);

@@ -58,6 +58,19 @@ pub fn decode_file(path: &Path, rate: u32) -> Result<Vec<i16>, String> {
     .map_err(|e| e.to_string())
 }
 
+/// The file up to `end_ms`, mono at `rate` — enough to crop or play a stretch without
+/// decoding the rest. A minute-long recording should not make a one-second preview wait.
+pub fn decode_upto(path: &Path, rate: u32, end_ms: u64) -> Result<Vec<i16>, String> {
+    let mut all: Vec<i16> = Vec::new();
+    let want = end_ms.max(1) as usize * rate as usize / 1000;
+    decode_chunks(path, rate, &mut |chunk, _| {
+        all.extend_from_slice(&chunk);
+        all.len() < want
+    })
+    .map(|_| all)
+    .map_err(|e| e.to_string())
+}
+
 /// Shared body: decode `path` to mono PCM at `rate` and hand `on_chunk` one
 /// `chunk_samples(rate)`-sized piece at a time, plus the file's length in
 /// seconds when the container reports one. Returning false stops early.
@@ -145,7 +158,7 @@ fn decode_chunks(path: &Path, rate: u32, on_chunk: &mut dyn FnMut(Vec<i16>, Opti
 
 #[cfg(test)]
 mod tests {
-    use super::decode_file;
+    use super::{decode_file, decode_upto};
     use crate::speakers::wav::write_wav;
     use std::path::{Path, PathBuf};
 
@@ -168,6 +181,22 @@ mod tests {
         for (want, got) in pcm.iter().zip(&got) {
             assert!((*want as i32 - *got as i32).abs() <= 1, "{want} became {got}");
         }
+    }
+
+    #[test]
+    fn a_bounded_decode_stops_once_the_end_it_was_asked_for_is_in_hand() {
+        let path = tempdir("bounded").join("long.wav");
+        // A minute of audio: decoding all of it to hear a second and a half is exactly the
+        // wait the preview button should not pay.
+        let pcm: Vec<i16> = (0..16_000 * 60).map(|i| (i % 3_000) as i16).collect();
+        write_wav(&path, &pcm, 16_000).unwrap();
+        let got = decode_upto(&path, 16_000, 1_500).unwrap();
+        assert!(
+            got.len() >= 1_500 * 16 && got.len() <= 1_500 * 16 + 4_096,
+            "must stop near the requested end, got {} of {} samples",
+            got.len(),
+            pcm.len()
+        );
     }
 
     #[test]

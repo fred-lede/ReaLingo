@@ -86,6 +86,14 @@ impl Player {
             .unwrap()
             .extend(self.pcm.iter().map(|&s| s as f32 / 32768.0));
     }
+
+    /// Silence now: whatever has not reached the device is thrown away instead of played out.
+    /// The spoken-translation path never calls this — it wants the last sentence to finish — but
+    /// a preview that is stopped, or replaced by the next one, must not keep playing underneath.
+    pub fn cancel(&mut self) {
+        self.closed.store(true, Ordering::Relaxed);
+        self.queue.lock().unwrap().clear();
+    }
 }
 
 impl Drop for Player {
@@ -93,7 +101,6 @@ impl Drop for Player {
         self.closed.store(true, Ordering::Relaxed);
     }
 }
-
 #[derive(Debug, serde::Serialize)]
 pub struct OutputDevice {
     value: String,
@@ -176,6 +183,26 @@ fn build(queue: Arc<Mutex<VecDeque<f32>>>, output: &str) -> Result<(cpal::Stream
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelling_throws_away_what_has_not_been_played_yet() {
+        // The stream thread keeps playing until the queue empties, which is what the spoken
+        // translations want. A preview that is stopped or replaced wants the opposite, so
+        // `cancel` has to empty the queue rather than only flag the player closed.
+        let mut player = Player {
+            queue: Arc::new(Mutex::new(VecDeque::new())),
+            resampler: Resampler::new(16_000, 48_000),
+            scratch: Vec::new(),
+            pcm: Vec::new(),
+            closed: Arc::new(AtomicBool::new(false)),
+        };
+        let bytes: Vec<u8> = (0..800).flat_map(|i| (i as i16).to_le_bytes()).collect();
+        player.push(&bytes);
+        assert!(!player.queue.lock().unwrap().is_empty(), "push must queue audio");
+        player.cancel();
+        assert!(player.queue.lock().unwrap().is_empty(), "cancel must silence, not drain");
+        assert!(player.closed.load(Ordering::Relaxed), "the thread must be told to finish");
+    }
 
     #[test]
     fn bluetooth_and_usb_outputs_keep_their_names_and_distinct_device_ids() {

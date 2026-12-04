@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { t } from "../../core/i18n";
@@ -202,6 +202,11 @@ async function stopPlay() {
   playing.value = false;
   await stopSnippet();
 }
+
+// Choosing different audio makes whatever plays the wrong audio, so it stops with the choice.
+watch(path, () => {
+  if (playing.value) void stopPlay();
+});
 
 async function togglePlay() {
   if (playing.value) {
