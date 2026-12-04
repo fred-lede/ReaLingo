@@ -201,7 +201,16 @@ const src = computed(() => {
   const text = convertTranscript(raw, transcriptStyle.value, uiLocale.value);
   return speaker ? `[${speakerLabel(speaker, t)}]  ${text}` : text;
 });
-const tgt = computed(() => convertTarget(live.value ? current.target : last.value?.target ?? "", targetLang.value));
+const tgt = computed(() => {
+  const text = convertTarget(live.value ? current.target : last.value?.target ?? "", targetLang.value);
+  // 僅譯文 hides the transcript line, which is where the speaker label normally rides: without it
+  // here too, the label would vanish from the overlay exactly as it did from the export. The mode
+  // is asked directly rather than through `showSource`, which is defined below and would not yet
+  // exist for the watchers set up between the two.
+  if (!text || style.value.mode !== "target") return text;
+  const speaker = live.value ? current.speaker : last.value?.speaker ?? "";
+  return speaker ? `[${speakerLabel(speaker, t)}]  ${text}` : text;
+});
 const srcStash = computed(() => convertTranscript(live.value ? current.sourceStash : "", transcriptStyle.value, uiLocale.value));
 const tgtStash = computed(() => convertTarget(live.value ? current.targetStash : "", targetLang.value));
 

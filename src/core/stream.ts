@@ -551,11 +551,14 @@ const asShown = (text: string) => convertTranscript(text, settings.transcriptSty
  */
 function shownLines(line: Line, targetLang = settings.targetLang): string[] {
   const mode = settings.sub?.mode ?? "both";
-  // A non-empty speaker label is prepended to the source line only; the translation carries
-  // no prefix (the label belongs to the source-language side).
-  const src = line.speaker ? `${speakerLabel(line.speaker, msg)}：${asShown(line.source)}` : asShown(line.source);
+  // The label belongs to the line, not to whichever half the mode happens to show: 僅譯文 has no
+  // source line to carry it, and the speaker used to vanish from the file with the transcript.
+  // It prefixes one line only — never the transcript and its translation both.
+  const label = line.speaker ? `${speakerLabel(line.speaker, msg)}：` : "";
+  const heard = asShown(line.source);
+  const src = heard ? `${label}${heard}` : "";
   const target = filed(convertTarget(line.target, targetLang));
-  if (mode === "target") return target ? [target] : src ? [src] : [];
+  if (mode === "target") return target ? [`${label}${target}`] : src ? [src] : [];
   if (mode === "source") return src ? [src] : [];
   return [src, target].filter(Boolean);
 }

@@ -58,7 +58,7 @@ test('the main window converts the transcript at render time, stored lines untou
   // The stored line stays what the engine emitted; only the export builders convert, and they
   // write what the subtitle mode shows.
   assert.doesNotMatch(stream, /source: convertTranscript/);
-  assert.match(stream, /const src = line\.speaker \? /);
+  assert.match(stream, /const label = line\.speaker \? /);
   assert.doesNotMatch(stream, /asShown\((line|l)\.target/);
   assert.match(stream, /shownLines\((l|line)(, targetLang)?\)\.join\("\\n"\)/);
   assert.match(stream, /const mode = settings\.sub\?\.mode \?\? "both"/);

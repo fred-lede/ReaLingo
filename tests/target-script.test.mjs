@@ -100,7 +100,7 @@ test('every view converts the translation line, and the export is told which lan
   assert.match(app, /settings\.transcriptStyle, settings\.targetLang, locale\.value\], pushOverlayStyle\)/);
 
   const overlay = read('../src/desktop/Subtitle.vue');
-  assert.match(overlay, /const tgt = computed\(\(\) => convertTarget\(live\.value \? current\.target : last\.value\?\.target/);
+  assert.match(overlay, /const text = convertTarget\(live\.value \? current\.target : last\.value\?\.target/);
   assert.match(overlay, /const tgtStash = computed\(\(\) => convertTarget\(live\.value \? current\.targetStash/);
   assert.match(overlay, /targetLang\.value = payload\.targetLang \?\? targetLang\.value/);
 
