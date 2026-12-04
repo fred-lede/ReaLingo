@@ -500,12 +500,70 @@ impl PendingGroup {
     }
 }
 
+/// One path's window state. A meeting runs two of these so a sentence half-spoken into the
+/// microphone cannot be continued by the loudspeaker's audio: each path segments on its own,
+/// commits its own text, and asks its own detector whether speech has stopped - the paths are
+/// not hearing the same thing, so a shared detector would answer for whichever was last heard.
+struct WindowPipes {
+    segmenter: SpeechSegmenter,
+    vad: Option<SileroVad>,
+    committed_until_ms: i64,
+    last_source: String,
+}
+
+/// The pipelines a session runs. A frame with no path to name - an audio file, a cloud stream,
+/// a meeting recognised as one mix - goes to `one`; a dual meeting gets one bundle per path,
+/// opened when that path first delivers audio.
+struct Paths {
+    one: WindowPipes,
+    sides: Vec<(Side, WindowPipes)>,
+    /// Kept so a path that arrives late still gets its own detector. None when the model was
+    /// missing and the session runs without voice activity detection.
+    vad_model: Option<std::path::PathBuf>,
+}
+
+impl Paths {
+    /// `first` is the detector the caller already loaded to report whether the model is
+    /// present, so the file is not read twice for the common single-path session. A dual
+    /// session has no `one` to fill, and each path loads its own.
+    fn new(dual: bool, vad_model: Option<std::path::PathBuf>, first: Option<SileroVad>) -> Self {
+        let one = WindowPipes {
+            segmenter: SpeechSegmenter::default(),
+            vad: if dual { None } else { first },
+            committed_until_ms: -1i64,
+            last_source: String::new(),
+        };
+        Self { one, sides: Vec::new(), vad_model }
+    }
+
+    fn pipes_for(&mut self, side: Option<Side>) -> &mut WindowPipes {
+        let Some(side) = side else { return &mut self.one };
+        if let Some(index) = self.sides.iter().position(|(known, _)| *known == side) {
+            return &mut self.sides[index].1;
+        }
+        let pipes = WindowPipes {
+            segmenter: SpeechSegmenter::default(),
+            vad: self.vad_model.as_ref().and_then(|path| SileroVad::load(path).ok()),
+            committed_until_ms: -1i64,
+            last_source: String::new(),
+        };
+        self.sides.push((side, pipes));
+        &mut self.sides.last_mut().expect("just opened").1
+    }
+
+    /// Every pipeline, so the session's last words are flushed from each of them.
+    fn each(&mut self) -> impl Iterator<Item = &mut WindowPipes> {
+        self.sides.iter_mut().map(|(_, pipes)| pipes).chain(std::iter::once(&mut self.one))
+    }
+}
+
 impl LocalSession {
     pub fn run(
         app: &AppHandle,
         settings: &Settings,
         target_language_name: &str,
         live_capture: bool,
+        dual: bool,
         mut audio_rx: Receiver<PathFrame>,
         stop: &Arc<AtomicBool>,
         models: &mut LocalModels,
@@ -602,6 +660,7 @@ impl LocalSession {
                     app,
                     settings,
                     live_capture,
+                    dual,
                     &mut audio_rx,
                     stop,
                     asr,
@@ -632,6 +691,7 @@ impl LocalSession {
         app: &AppHandle,
         settings: &Settings,
         live_capture: bool,
+        dual: bool,
         audio_rx: &mut Receiver<PathFrame>,
         stop: &Arc<AtomicBool>,
         asr: &dyn AsrEngine,
@@ -641,26 +701,28 @@ impl LocalSession {
         segment_table: &std::sync::Mutex<SegmentTable>,
         sides: &std::sync::Mutex<Sides>,
     ) -> Result<(), String> {
-        let mut segmenter = SpeechSegmenter::default();
-        let vad_result = app.path().resolve("resources/ggml-silero-v5.1.2.bin", BaseDirectory::Resource)
+        // The detector is loaded once to answer whether the model is there at all, and that
+        // instance seeds the single pipeline. A dual session keeps the file path instead, so
+        // each capture path can load its own: the detector answers "has this path stopped
+        // speaking", and the two paths are not hearing the same thing.
+        let loaded = app.path().resolve("resources/ggml-silero-v5.1.2.bin", BaseDirectory::Resource)
             .map_err(|error| error.to_string())
-            .and_then(|path| SileroVad::load(&path));
-        let mut vad = match vad_result {
-            Ok(vad) => Some(vad),
+            .and_then(|path| SileroVad::load(&path).map(|vad| (path, vad)));
+        let (vad_model, first_vad) = match loaded {
+            Ok((path, vad)) => {
+                let _ = app.emit(realtime::RAW_EVENT, serde_json::json!({
+                    "type": "local.vad", "status": "enabled", "model": "silero-v5.1.2",
+                }));
+                (Some(path), Some(vad))
+            }
             Err(reason) => {
                 let _ = app.emit(realtime::RAW_EVENT, serde_json::json!({
                     "type": "local.vad", "status": "disabled", "reason": reason,
                 }));
-                None
+                (None, None)
             }
         };
-        if vad.is_some() {
-            let _ = app.emit(realtime::RAW_EVENT, serde_json::json!({
-                "type": "local.vad", "status": "enabled", "model": "silero-v5.1.2",
-            }));
-        }
-        let mut committed_until_ms = -1i64;
-        let mut last_source = String::new();
+        let mut paths = Paths::new(dual, vad_model, first_vad);
         let mut catching_up = false;
         let mut hop = HOP;
         let mut last_reported = asr.backend_status();
@@ -668,11 +730,12 @@ impl LocalSession {
             // The side is carried for the labelling below; the segmenter does not care which
             // path a chunk came from, only that the chunks keep their order.
             let chunk = audio_rx.blocking_recv();
-            if let Some(PathFrame { samples, .. }) = chunk {
+            if let Some(PathFrame { samples, side }) = chunk {
                 hop = hop_for_queue(audio_rx.len(), live_capture, &mut catching_up);
-                for window in segmenter.push(&samples, hop) {
-                    let decision = vad_decision(&mut vad, app, &window.samples);
-                    let Some((window, force)) = schedule_vad_window(&mut segmenter, window, decision) else { continue };
+                let pipes = paths.pipes_for(side);
+                for window in pipes.segmenter.push(&samples, hop) {
+                    let decision = vad_decision(&mut pipes.vad, app, &window.samples);
+                    let Some((window, force)) = schedule_vad_window(&mut pipes.segmenter, window, decision) else { continue };
                     Self::process_window(
                         app,
                         settings,
@@ -682,8 +745,8 @@ impl LocalSession {
                         window,
                         hop,
                         force,
-                        &mut committed_until_ms,
-                        &mut last_source,
+                        &mut pipes.committed_until_ms,
+                        &mut pipes.last_source,
                         audio_rx.len(),
                         speaker,
                         segment_table,
@@ -698,9 +761,12 @@ impl LocalSession {
                 break;
             }
         }
-        if let Some(window) = segmenter.flush() {
-            if vad_decision(&mut vad, app, &window.samples) == VadDecision::Silence {
-                return Ok(());
+        // Whatever every pipeline still holds has to reach the model before the session ends -
+        // the microphone's last sentence and the loudspeaker's are both still owed.
+        for pipes in paths.each() {
+            let Some(window) = pipes.segmenter.flush() else { continue };
+            if vad_decision(&mut pipes.vad, app, &window.samples) == VadDecision::Silence {
+                continue;
             }
             Self::process_window(
                 app,
@@ -711,8 +777,8 @@ impl LocalSession {
                 window,
                 hop,
                 true,
-                &mut committed_until_ms,
-                &mut last_source,
+                &mut pipes.committed_until_ms,
+                &mut pipes.last_source,
                 audio_rx.len(),
                 speaker,
                 segment_table,
@@ -1032,10 +1098,62 @@ impl LocalSession {
 
 #[cfg(test)]
 mod tests {
-    use super::{backend_event, initial_backend_events, collapse_repeated_asr_segments, committable, hop_for_queue, trim_repeated_prefix, asr_language, target_is_chinese, label_source, label_per_turn, carry_audio, turn_label, PendingGroup, SegmentTable, SegmentTag, SpeechSegmenter, SubtitleSegment, HOP, RATE};
+    use super::{backend_event, initial_backend_events, collapse_repeated_asr_segments, committable, hop_for_queue, trim_repeated_prefix, asr_language, target_is_chinese, label_source, label_per_turn, carry_audio, turn_label, Paths, PendingGroup, SegmentTable, SegmentTag, SpeechSegmenter, SubtitleSegment, HOP, RATE};
+    use crate::audio::mix::Side;
     use crate::{config::{GlossaryEntry, TranslationPace}, local::glossary::GlossaryMatcher};
     use crate::local::backend_status::BackendStatus;
     use std::time::{Duration, Instant};
+
+    /// A meeting runs one recognition pipeline per capture path. A sentence half-spoken into
+    /// the microphone must not be continued by the loudspeaker's audio, and each path commits
+    /// its own text on its own schedule.
+    #[test]
+    fn each_capture_path_keeps_its_own_window_state() {
+        let mut paths = Paths::new(true, None, None);
+        paths.pipes_for(Some(Side::Near)).committed_until_ms = 5_000;
+        paths.pipes_for(Some(Side::Far)).committed_until_ms = 1_000;
+        assert_eq!(paths.pipes_for(Some(Side::Near)).committed_until_ms, 5_000);
+        assert_eq!(paths.pipes_for(Some(Side::Far)).committed_until_ms, 1_000);
+        paths.pipes_for(Some(Side::Near)).last_source = "zh".to_string();
+        assert_eq!(paths.pipes_for(Some(Side::Near)).last_source, "zh", "the same path keeps the same pipeline");
+    }
+
+    #[test]
+    fn a_window_never_carries_audio_from_the_other_path() {
+        let mut paths = Paths::new(true, None, None);
+        paths.pipes_for(Some(Side::Near)).segmenter.push(&vec![8_000i16; RATE], HOP);
+        paths.pipes_for(Some(Side::Far)).segmenter.push(&vec![-8_000i16; RATE], HOP);
+        for (side, positive) in [(Side::Near, true), (Side::Far, false)] {
+            let window = paths.pipes_for(Some(side)).segmenter.flush().expect("the path has pending audio");
+            let pure = window.samples.iter().all(|sample| if positive { *sample > 0.0 } else { *sample < 0.0 });
+            assert!(pure, "a {side:?} window carries the other path's audio");
+        }
+    }
+
+    /// An audio file, a cloud stream and a mixed meeting all deliver frames with no path to
+    /// name: they share one pipeline and must not open per-path state.
+    #[test]
+    fn a_frame_without_a_path_shares_one_pipeline() {
+        let mut paths = Paths::new(true, None, None);
+        paths.pipes_for(None).committed_until_ms = 700;
+        assert_eq!(paths.pipes_for(None).committed_until_ms, 700);
+        assert!(paths.sides.is_empty(), "an unnamed frame must not open per-path pipelines");
+    }
+
+    #[test]
+    fn every_pipeline_reaches_the_model_before_the_session_ends() {
+        let mut paths = Paths::new(true, None, None);
+        paths.pipes_for(Some(Side::Near)).segmenter.push(&vec![8_000i16; RATE / 2], HOP);
+        paths.pipes_for(Some(Side::Far)).segmenter.push(&vec![-8_000i16; RATE / 2], HOP);
+        paths.pipes_for(None).segmenter.push(&vec![1_000i16; RATE / 2], HOP);
+        let mut flushed = 0;
+        paths.each().for_each(|pipes| {
+            if pipes.segmenter.flush().is_some() {
+                flushed += 1;
+            }
+        });
+        assert_eq!(flushed, 3, "the last words of every path still have to be transcribed");
+    }
 
     /// The setting says "turn" or it does not. Anything else - including the empty string a
     /// settings file saved before the option existed holds - keeps one label per VAD window.

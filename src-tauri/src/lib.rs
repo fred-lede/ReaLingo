@@ -572,6 +572,7 @@ async fn start_stream(
                     &settings,
                     &target_language_name,
                     live_capture,
+                    dual,
                     rx,
                     &stop,
                     models.models_mut(),
