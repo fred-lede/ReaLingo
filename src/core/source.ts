@@ -88,3 +88,26 @@ export function fallbackDevice(
   if (list.some((d) => d.id === remembered)) return remembered;
   return preferred ?? list[0]?.id ?? "";
 }
+
+/** Which explanation a two-path session deserves, or none. */
+export type PathsHint = "pathsDual" | "pathsMixedSame" | "";
+
+/**
+ * A meeting that is recognised per path gains a second row when both sides talk, so the user is
+ * told that is what happened. A pair that had to be mixed because both paths are the same device
+ * is worth saying too — the far end would otherwise look like it was ignored. A mixed session
+ * with no such reason (a cloud session, which is mixed by nature) asked for nothing, so it gets
+ * no notice.
+ */
+/**
+ * The mode is stored once (`dual`, `mixed`, or `same-endpoint`) and read from two places: while
+ * the session runs and when it is reopened. A meeting recognised per path gains a second row when
+ * both sides talk, so the user is told that is what happened; a pair that had to be mixed because
+ * both paths are one device is worth saying too, because the far end would otherwise look ignored.
+ * A session mixed with no such reason - a cloud session, which is mixed by nature - asked for
+ * nothing, so it gets no notice.
+ */
+export function pathsHint(mode: string | null | undefined): PathsHint {
+  if (mode === "dual") return "pathsDual";
+  return mode === "same-endpoint" ? "pathsMixedSame" : "";
+}

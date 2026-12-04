@@ -7,6 +7,7 @@ import { saveAs, type Line } from "../core/stream";
 import { settings } from "../core/store";
 import { convertTarget, convertTranscript } from "../core/convert";
 import { resolveSpeaker, sideLabel, speakerLabel } from "../core/speaker-picker";
+import { pathsHint } from "../core/source";
 
 /** Each line keeps the label it was heard with; the session's mapping resolves it. */
 const speakerNames = computed<Record<string, string>>(
@@ -37,6 +38,8 @@ interface Meta {
   recording?: string | null;
   /** Anonymous label -> name, for a session saved before the rename happened. */
   speakerNames?: Record<string, string> | null;
+  /** How a two-source session was recognised: "dual", "mixed" or "same-endpoint". */
+  paths?: string | null;
 }
 interface SessionRow {
   id: string;
@@ -106,6 +109,8 @@ const shown = computed(() => {
  */
 const sessionTarget = computed(() =>
   sessions.value.find((s) => s.id === openId.value)?.meta?.target ?? settings.targetLang);
+/** Why this session's rows are shaped as they are, said once instead of per line. */
+const pathsNote = computed(() => pathsHint(sessions.value.find((s) => s.id === openId.value)?.meta?.paths));
 
 /** True on the second click, and disarms; false on the first, and arms. */
 function armedFor(what: string): boolean {
@@ -170,6 +175,7 @@ async function remove(id: string) {
         <button class="mobile-action danger" @click="remove(openId)">{{ armed === openId ? t("historyConfirm") : t("historyDel") }}</button>
         <button class="mobile-action danger" @click="clearAll">{{ armed === "*" ? t("historyConfirm") : t("historyClear") }}</button>
       </div>
+      <p v-if="pathsNote" class="mode-note">{{ t(pathsNote) }}</p>
       <div class="mobile-rows">
         <p v-if="!shown.length" class="mobile-no-rows">{{ t("historyPick") }}</p>
         <article v-for="l in shown" :key="l.id" class="history-row">
@@ -214,6 +220,7 @@ async function remove(id: string) {
           </button>
         </div>
 
+        <p v-if="pathsNote" class="mode-note">{{ t(pathsNote) }}</p>
         <div class="rows">
           <p v-if="!shown.length" class="blank">{{ t("historyPick") }}</p>
           <article v-for="l in shown" :key="l.id">
@@ -250,6 +257,7 @@ async function remove(id: string) {
 .mobile-rows { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; padding: 2px 2px 12px; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
 .history-row { padding: 12px 13px; border-radius: 15px; background: var(--glass); box-shadow: inset 0 0 0 1px var(--hairline); }
 .mobile-no-rows { margin: auto; color: var(--ink-3); font-size: 13px; }
+.mode-note { flex: 0 0 auto; margin: 0; color: var(--ink-3); font-size: 12px; }
 /* A fixed box rather than one that grows with the longest session: the sheet must not
    change size every time another row is selected. */
 .panes {

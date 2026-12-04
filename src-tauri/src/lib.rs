@@ -871,6 +871,7 @@ pub fn run() {
             #[cfg(any(target_os = "macos", windows))]
             speakers::commands::assign_speaker,
             history::history_set_recording,
+            history::history_set_paths,
             history::history_set_speaker_names,
             #[cfg(any(target_os = "macos", windows))]
             speakers::commands::save_speaker_sample,

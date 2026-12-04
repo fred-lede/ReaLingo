@@ -49,6 +49,7 @@ import {
   warnMsg,
   renameSpeakerLines,
   currentSessionId,
+  pathsNote,
 } from "../core/stream";
 
 import { captureModeOf, endpointShared, fallbackDevice, nextCapture, sourceOf, withRecording, type SourceKind } from "../core/source";
@@ -785,6 +786,7 @@ watch([lines, current], async () => {
               <p v-if="inputTooQuiet" class="hint">{{ t("inputTooQuiet") }}</p>
               <p v-if="sourceKind === 'mix'" class="hint">{{ t("srcMixHint") }}</p>
               <p v-if="sourceKind === 'mix' && sameEndpoint" class="hint">{{ t("srcSameEndpoint") }}</p>
+              <p v-if="pathsNote" class="hint">{{ t(pathsNote) }}</p>
               <p v-if="bleedsSpeak" class="hint">{{ t("srcSpeakBleed") }}</p>
               <template v-if="recordableSource">
                 <label class="line">

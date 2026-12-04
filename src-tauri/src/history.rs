@@ -40,6 +40,12 @@ pub struct Meta {
     /// them, so a name assigned halfway through renames the whole session without rewriting it.
     #[serde(rename = "speakerNames", default, skip_serializing_if = "Option::is_none")]
     speaker_names: Option<std::collections::BTreeMap<String, String>>,
+    /// How a two-source session was recognised: `dual` (the microphone and the system audio each
+    /// on their own), or `mixed` (one summed stream) with `same-endpoint` saying the pair was one
+    /// device, which is why mixing was the only honest choice. Written when capture starts, like
+    /// the recording name, because the answer depends on the endpoints actually chosen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    paths: Option<String>,
 }
 
 /// One finished sentence: its transcript and its translation.
@@ -171,6 +177,10 @@ fn set_speaker_names(
     set_first_line(dir, id, |meta| meta.speaker_names = Some(names))
 }
 
+fn set_paths(dir: &std::path::Path, id: &str, mode: &str) -> Result<(), String> {
+    set_first_line(dir, id, |meta| meta.paths = Some(mode.to_string()))
+}
+
 /// Remember which recording a session produced, once capture has named it.
 #[tauri::command]
 pub fn history_set_recording(app: AppHandle, id: String, file: String) -> Result<(), String> {
@@ -186,6 +196,12 @@ pub fn history_set_speaker_names(
     names: std::collections::BTreeMap<String, String>,
 ) -> Result<(), String> {
     set_speaker_names(&dir(&app)?, &id, names)
+}
+
+/// Remember how a two-source session was recognised, so a reopened one explains its own rows.
+#[tauri::command]
+pub fn history_set_paths(app: AppHandle, id: String, mode: String) -> Result<(), String> {
+    set_paths(&dir(&app)?, &id, &mode)
 }
 
 /// Opens the file with its meta line. Called once, when a run starts.
@@ -327,6 +343,39 @@ mod tests {
         assert_eq!(got.next().unwrap(), lines[1]);
         assert_eq!(got.next().unwrap(), lines[2]);
         fs::remove_dir_all(dir).ok();
+    }
+
+    /// The mode is decided once, at the start, and must not disturb what was already written.
+    #[test]
+    fn a_session_meta_can_gain_the_recognition_mode_without_touching_the_sentences() {
+        let dir = temp_history("gain-paths");
+        let meta = r#"{"v":1,"at":1,"source":"auto","target":"en","model":"m","kind":"device"}"#;
+        let lines = [
+            meta,
+            r#"{"at":2,"source":"你好","target":"Hello"}"#,
+            r#"{"at":3,"source":"謝謝","target":"Thanks"}"#,
+        ];
+        fs::write(dir.join("s1.jsonl"), lines.join("\n") + "\n").unwrap();
+
+        set_paths(&dir, "s1", "dual").unwrap();
+
+        let after = fs::read_to_string(dir.join("s1.jsonl")).unwrap();
+        let mut got = after.lines();
+        let first = got.next().unwrap();
+        assert!(first.contains(r#""paths":"dual""#), "{first}");
+        assert_eq!(got.next().unwrap(), lines[1]);
+        assert_eq!(got.next().unwrap(), lines[2]);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    /// A session file from before this field existed still opens, and stays written the way it
+    /// was: an answer the app never recorded is not invented on the way out.
+    #[test]
+    fn an_older_session_keeps_its_shape_without_a_recognition_mode() {
+        let meta = r#"{"v":1,"at":1,"source":"auto","target":"en","model":"m","kind":"device","recording":"mix-1.mp3","speakerNames":{"speaker#2":"王總"}}"#;
+        let back: Meta = serde_json::from_str(meta).unwrap();
+        assert_eq!(back.paths, None);
+        assert_eq!(serde_json::to_string(&back).unwrap(), meta);
     }
 
     #[test]

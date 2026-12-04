@@ -9,6 +9,7 @@ import { convertTarget, convertTranscript, ensureTraditional, wantsTraditional }
 import { langName } from "./languages";
 import { sideLabel, speakerLabel } from "./speaker-picker";
 import { emptyLocalDiagnostics, updateLocalDiagnostics } from "./local-diagnostics";
+import { pathsHint, type PathsHint } from "./source";
 
 export interface SourcePart {
   startMs: number;
@@ -69,6 +70,11 @@ export const fileProgress = ref<{ sent: number; total: number | null } | null>(n
 /** Raw server frames, newest last — the diagnostics drawer. */
 export const rawLog = ref<unknown[]>([]);
 export const localDiagnostics = ref(emptyLocalDiagnostics());
+/**
+ * Why a two-source session's rows look the way they do: recognised per path, or summed because
+ * both paths are one device. Set by the frame capture sends when it starts, empty otherwise.
+ */
+export const pathsNote = ref<PathsHint>("");
 export const audioMs = ref(0);
 export const lastServerEvent = ref("");
 export const lastServerError = ref("");
@@ -124,7 +130,10 @@ function warn(text: string) {
  * Fire and forget: a disk that will not take the line must not stall the subtitle. It does
  * have to be said, though — otherwise the run looks recorded and is not.
  */
-function record(cmd: "history_open" | "history_append" | "history_set_speaker_names", args: object) {
+function record(
+  cmd: "history_open" | "history_append" | "history_set_speaker_names" | "history_set_paths",
+  args: object,
+) {
   if (!sessionId) return;
   void invoke(cmd, { id: sessionId, ...args }).catch((e) => {
     sessionId = "";
@@ -440,6 +449,14 @@ const eventsReady = listen<RtEvent>("rt://event", ({ payload: e }) => {
 });
 const rawReady = listen("rt://raw", ({ payload }) => {
   localDiagnostics.value = updateLocalDiagnostics(localDiagnostics.value, payload);
+  const frame = payload as { type?: string; mode?: string; reason?: string | null } | null;
+  if (frame?.type === "local.paths") {
+    // One word carries the reason: a pair mixed because it is one device is not the same as a
+    // cloud session being mixed by design, and a reopened session should say which it was.
+    const mode = frame.mode === "dual" ? "dual" : frame.reason === "same-endpoint" ? "same-endpoint" : "mixed";
+    pathsNote.value = pathsHint(mode);
+    record("history_set_paths", { mode });
+  }
   if (payload && typeof payload === "object" && "type" in payload && typeof payload.type === "string") lastServerEvent.value = payload.type;
   rawLog.value.push(payload);
   if (rawLog.value.length > 300) rawLog.value.splice(0, rawLog.value.length - 300);
@@ -475,6 +492,7 @@ export function speakerRenames(): Record<string, string> {
 /** Clears the panel and the export together: what is gone from the screen is gone from the file. */
 export function clearStream() {
   renames.clear();
+  pathsNote.value = "";
   lines.value = [];
   sessionLines.value = [];
   rowsById.clear();
@@ -492,6 +510,7 @@ export async function start(source: Source, speak: boolean) {
   sessionLines.value = [];
   rowsById.clear();
   detectedLang.value = "";
+  pathsNote.value = "";
   resetTurns();
   rawLog.value = [];
   // Per-session counters reset; the backend answers carry over — the models
