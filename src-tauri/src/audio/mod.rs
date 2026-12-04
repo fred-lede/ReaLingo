@@ -22,6 +22,7 @@
 //! Linux has no such filter, so the frontend does not offer speaking with system audio there.
 
 #[cfg(any(target_os = "android", test))]
+mod mix;
 mod android;
 // PulseAudio monitoring forks pactl/parec on desktop Linux; Android uses AAudio.
 #[cfg(all(target_os = "linux", not(target_os = "android")))]
