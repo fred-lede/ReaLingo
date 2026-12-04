@@ -15,6 +15,7 @@ test('mobile history loads, searches, exports and confirms deletion of the selec
     convertTranscript: (text) => text, convertTarget: (text) => text,
     resolveSpeaker: (label, saved) => (label ? (saved && saved[label]) || label : ''),
     speakerLabel: (label) => label,
+    sideLabel: (side) => side ?? '',
     histSrc: (l) => l.speaker ? `[${l.speaker}]  ${l.source}` : l.source,
     invoke: async (cmd, args) => {
       calls.push([cmd, args]);

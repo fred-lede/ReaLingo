@@ -18,7 +18,7 @@ import History from "../shared/History.vue";
 import Speakers from "./components/Speakers.vue";
 import SpeakerPicker from "./components/SpeakerPicker.vue";
 import { closeCrop, cropRequest, requestCrop, setSessionRecording } from "../core/speakers";
-import { speakerLabel } from "../core/speaker-picker";
+import { sideLabel, speakerLabel } from "../core/speaker-picker";
 import { AUDIO_EXT, audioFromDrop } from "../core/options";
 import SpeakerPopover from "./components/SpeakerPopover.vue";
 import { locale, t } from "../core/i18n";
@@ -1068,7 +1068,8 @@ watch([lines, current], async () => {
                 :disabled="!l.speakerSegment"
                 :title="spkTitle(l)"
                 @click="openSpk($event, l)"
-              >{{ speakerLabel(l.speaker, t) }}</button>{{ srcText(l.source) }}
+              >{{ speakerLabel(l.speaker, t) }}</button>
+              <span v-if="l.side" class="side">{{ sideLabel(l.side, t) }}</span>{{ srcText(l.source) }}
             </p>
             <p v-if="l.target" class="tgt">{{ convertTarget(l.target, settings.targetLang) }}</p>
           </article>
@@ -1084,7 +1085,8 @@ watch([lines, current], async () => {
                 :disabled="!current.speakerSegment"
                 :title="spkTitle(current)"
                 @click="openSpk($event, current)"
-              >{{ speakerLabel(current.speaker, t) }}</button>{{ srcText(current.source) }}<span class="stash">{{ convertTranscript(current.sourceStash, settings.transcriptStyle, locale) }}</span>
+              >{{ speakerLabel(current.speaker, t) }}</button>
+              <span v-if="current.side" class="side">{{ sideLabel(current.side, t) }}</span>{{ srcText(current.source) }}<span class="stash">{{ convertTranscript(current.sourceStash, settings.transcriptStyle, locale) }}</span>
             </p>
             <p v-if="!transcribingOnly || current.target || current.targetStash" class="tgt">
               {{ convertTarget(current.target, settings.targetLang) }}<span class="stash">{{ convertTarget(current.targetStash, settings.targetLang) }}</span><span class="caret" />
@@ -1278,6 +1280,13 @@ watch([lines, current], async () => {
 .spk:disabled {
   opacity: 0.55;
   cursor: default;
+}
+// Which of the two capture paths the line came from. Quieter than the name it stands in for:
+// a fact about the audio, not a handle the user clicks.
+.side {
+  margin-right: 8px;
+  color: var(--ink-3);
+  font-size: 11px;
 }
 
 .line-item { animation: slidein 0.35s var(--ease); }

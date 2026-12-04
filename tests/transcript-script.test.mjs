@@ -7,6 +7,7 @@ import { computed, nextTick, ref, watch } from 'vue';
 import { readFileSync } from 'node:fs';
 import { vueScript } from './helpers/vue-script.mjs';
 import { convertTarget, convertTranscript, ensureTraditional } from '../src/core/convert.ts';
+import { sideLabel, speakerLabel } from '../src/core/speaker-picker.ts';
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8');
 
@@ -22,7 +23,7 @@ test('the overlay renders the transcript in the script the main window sends it'
     current: { source: '软件更新完成', target: '', sourceStash: '', targetStash: '' },
     lines: ref([{ id: 1, source: '出租车', target: '' }]),
     locale: ref('zh'),
-    convertTranscript, convertTarget,
+    convertTranscript, convertTarget, speakerLabel, sideLabel,
     t: (key) => key,
   }, ['src', 'showSource', 'transcribingOnly', 'transcriptStyle']);
 
@@ -58,7 +59,7 @@ test('the main window converts the transcript at render time, stored lines untou
   // The stored line stays what the engine emitted; only the export builders convert, and they
   // write what the subtitle mode shows.
   assert.doesNotMatch(stream, /source: convertTranscript/);
-  assert.match(stream, /const label = line\.speaker \? /);
+  assert.match(stream, /const who = speakerLabel\(line\.speaker, msg\)/, "the label comes from the line, not from the mode");
   assert.doesNotMatch(stream, /asShown\((line|l)\.target/);
   assert.match(stream, /shownLines\((l|line)(, targetLang)?\)\.join\("\\n"\)/);
   assert.match(stream, /const mode = settings\.sub\?\.mode \?\? "both"/);

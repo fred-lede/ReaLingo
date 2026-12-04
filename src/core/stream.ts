@@ -7,7 +7,7 @@ import { locale, t as msg } from "./i18n";
 import { settings, type RecordingFormat } from "./store";
 import { convertTarget, convertTranscript, ensureTraditional, wantsTraditional } from "./convert";
 import { langName } from "./languages";
-import { speakerLabel } from "./speaker-picker";
+import { sideLabel, speakerLabel } from "./speaker-picker";
 import { emptyLocalDiagnostics, updateLocalDiagnostics } from "./local-diagnostics";
 
 export interface SourcePart {
@@ -568,7 +568,8 @@ function shownLines(line: Line, targetLang = settings.targetLang): string[] {
   // The label belongs to the line, not to whichever half the mode happens to show: 僅譯文 has no
   // source line to carry it, and the speaker used to vanish from the file with the transcript.
   // It prefixes one line only — never the transcript and its translation both.
-  const label = line.speaker ? `${speakerLabel(line.speaker, msg)}：` : "";
+  const who = speakerLabel(line.speaker, msg) || sideLabel(line.side, msg);
+  const label = who ? `${who}：` : "";
   const heard = asShown(line.source);
   const src = heard ? `${label}${heard}` : "";
   const target = filed(convertTarget(line.target, targetLang));

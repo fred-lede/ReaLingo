@@ -77,3 +77,22 @@ test('a line with no speaker is exported unchanged, and the label appears once p
   // A chosen name is used as it stands, and only once.
   assert.equal(stream.exportTxt(named), '王總：hi\n嗨');
 });
+
+test('a line the session never named says which side spoke', () => {
+  // The meeting case without voiceprints: the mixer knows which path carried each stretch, and an
+  // unnamed line says so. The path stands in for a name; it never joins one.
+  const rows = [
+    { source: 'hello', target: '你好', side: 'near', start: 0, end: 2000, at: 0 },
+    { source: 'bye', target: '再見', side: 'far', start: 2000, end: 4000, at: 2000 },
+  ];
+
+  settings.sub.mode = 'both';
+  assert.deepEqual(cueTexts(stream.exportSrt(rows)), ['sideNear：hello\n你好', 'sideFar：bye\n再見']);
+
+  settings.sub.mode = 'target';
+  assert.equal(stream.exportTxt(rows), 'sideNear：你好\n\nsideFar：再見');
+
+  settings.sub.mode = 'both';
+  const named = [{ source: 'hi', target: '嗨', speaker: '王總', side: 'near', start: 0, end: 1000, at: 0 }];
+  assert.equal(stream.exportTxt(named), '王總：hi\n嗨', 'a name says more than the path');
+});

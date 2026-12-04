@@ -14,7 +14,7 @@ import {
 import { initSettings, settings, type SubtitleStyle } from "../core/store";
 import { current, lines } from "../core/stream";
 import { locale, t } from "../core/i18n";
-import { speakerLabel } from "../core/speaker-picker";
+import { sideLabel, speakerLabel } from "../core/speaker-picker";
 import { centerShift, clampBottom, initialSpot, plateWidth } from "../core/subtitle-fit";
 import { convertTarget, convertTranscript, type TranscriptStyle } from "../core/convert";
 
@@ -255,11 +255,17 @@ async function openMenu() {
 
 const last = computed(() => lines.value[lines.value.length - 1]);
 const live = computed(() => !!(current.source || current.target || current.sourceStash || current.targetStash));
+// Who a line shows: the name when the session has one, otherwise which capture path carried
+// it. Never both - the side is what a name stands in for, not an extra label.
+function who(line: { speaker?: string; side?: string }): string {
+  const name = speakerLabel(line.speaker ?? "", t) || sideLabel(line.side, t);
+  return name ? `[${name}]  ` : "";
+}
+
 const src = computed(() => {
   const raw = live.value ? current.source : last.value?.source ?? "";
-  const speaker = live.value ? current.speaker : last.value?.speaker ?? "";
   const text = convertTranscript(raw, transcriptStyle.value, uiLocale.value);
-  return speaker ? `[${speakerLabel(speaker, t)}]  ${text}` : text;
+  return `${who(live.value ? current : last.value ?? {})}${text}`;
 });
 const tgt = computed(() => {
   const text = convertTarget(live.value ? current.target : last.value?.target ?? "", targetLang.value);
@@ -268,8 +274,7 @@ const tgt = computed(() => {
   // is asked directly rather than through `showSource`, which is defined below and would not yet
   // exist for the watchers set up between the two.
   if (!text || style.value.mode !== "target") return text;
-  const speaker = live.value ? current.speaker : last.value?.speaker ?? "";
-  return speaker ? `[${speakerLabel(speaker, t)}]  ${text}` : text;
+  return `${who(live.value ? current : last.value ?? {})}${text}`;
 });
 const srcStash = computed(() => convertTranscript(live.value ? current.sourceStash : "", transcriptStyle.value, uiLocale.value));
 const tgtStash = computed(() => convertTarget(live.value ? current.targetStash : "", targetLang.value));

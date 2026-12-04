@@ -95,3 +95,12 @@ export function speakerLabel(label: string | undefined, tr: (key: "speakerUnregi
   const anonymous = ANONYMOUS.exec(label);
   return anonymous ? `${tr("speakerUnregistered")} ${anonymous[1]}` : label;
 }
+
+/**
+ * Which capture path a line came from, when the session listened to two. A name says more,
+ * so a line that has one is not also marked; a session with a single path has no side to
+ * report and renders nothing.
+ */
+export function sideLabel(side: string | undefined, tr: (key: "sideNear" | "sideFar") => string): string {
+  return side === "near" ? tr("sideNear") : side === "far" ? tr("sideFar") : "";
+}

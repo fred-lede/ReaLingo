@@ -6,17 +6,18 @@ import { locale, t } from "../core/i18n";
 import { saveAs, type Line } from "../core/stream";
 import { settings } from "../core/store";
 import { convertTarget, convertTranscript } from "../core/convert";
-import { resolveSpeaker, speakerLabel } from "../core/speaker-picker";
+import { resolveSpeaker, sideLabel, speakerLabel } from "../core/speaker-picker";
 
 /** Each line keeps the label it was heard with; the session's mapping resolves it. */
 const speakerNames = computed<Record<string, string>>(
   () => sessions.value.find((s) => s.id === openId.value)?.meta?.speakerNames ?? {},
 );
 
-function histSrc(l: { source: string; speaker?: string }): string {
+function histSrc(l: { source: string; speaker?: string; side?: string }): string {
   const text = convertTranscript(l.source, settings.transcriptStyle, locale.value);
   // The same helper the live view uses, so a saved session cannot read differently from a live one.
-  const who = speakerLabel(resolveSpeaker(l.speaker, speakerNames.value), t);
+  // The capture path stands in when the session never named the voice.
+  const who = speakerLabel(resolveSpeaker(l.speaker, speakerNames.value), t) || sideLabel(l.side, t);
   if (!who) return text;
   return `[${who}]  ${text}`;
 }

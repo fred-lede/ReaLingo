@@ -120,3 +120,26 @@ test("the crop sheet plays the stretch it is about to keep", () => {
   const rust = readFileSync(new URL("../src-tauri/src/lib.rs", import.meta.url), "utf8");
   assert.match(rust, /speakers::commands::preview_source/);
 });
+
+test("the near or far mark appears once per line, never twice", async () => {
+  const { sideLabel } = await import("../src/core/speaker-picker.ts");
+  const key = (k) => k;
+  assert.equal(sideLabel("near", key), "sideNear");
+  assert.equal(sideLabel("far", key), "sideFar");
+  assert.equal(sideLabel(undefined, key), "", "a session with one capture path marks nothing");
+
+  // A file line carries the name when there is one, and the side only in its place: stacking
+  // 講者 1：這側： would say the same thing twice.
+  assert.match(stream, /speakerLabel\(line\.speaker, msg\)\s*\|\|\s*sideLabel\(/, "the export prefix picks one label");
+  const overlay = readFileSync(new URL("../src/desktop/Subtitle.vue", import.meta.url), "utf8");
+  assert.match(overlay, /sideLabel\(/, "the plate marks the side when no name does");
+  const app = readFileSync(new URL("../src/desktop/App.vue", import.meta.url), "utf8");
+  assert.equal(app.match(/sideLabel\(/g)?.length, 2, "the stored rows and the live row both mark it");
+  const history = readFileSync(new URL("../src/shared/History.vue", import.meta.url), "utf8");
+  assert.match(history, /sideLabel\(/, "a reopened session still says who spoke");
+
+  const i18n = readFileSync(new URL("../src/core/i18n.ts", import.meta.url), "utf8");
+  for (const k of ["sideNear", "sideFar"]) {
+    assert.equal(i18n.split(`${k}: `).length - 1, 3, `${k} is missing from one language`);
+  }
+});
