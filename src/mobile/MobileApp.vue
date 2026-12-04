@@ -121,7 +121,7 @@ onUnmounted(() => {
 
 /* ---------- derived ---------- */
 const running = computed(() => isRunning());
-const srcLabel = computed(() => t(({ mic: "srcMic", system: "srcSystem", file: "srcFile" } as const)[session.sourceKind.value]));
+const srcLabel = computed(() => t(({ mic: "srcMic", system: "srcSystem", mix: "srcSystem", file: "srcFile" } as const)[session.sourceKind.value]));
 const modelLine = computed(() => `${modelName(settings.protocol, settings.model)} · ${PRESETS[settings.protocol][0].langs} ${t("langsUnit")}`);
 const bad = computed(() => pendingList());
 const emptyText = computed(() => tf("streamEmptyPhone", { lang: langName(settings.targetLang, locale.value) }));

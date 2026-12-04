@@ -4,7 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 // `t` is a Turn everywhere in this file, so the translator comes in under another name.
 import { locale, t as msg } from "./i18n";
-import { settings } from "./store";
+import { settings, type RecordingFormat } from "./store";
 import { convertTarget, convertTranscript, ensureTraditional, wantsTraditional } from "./convert";
 import { langName } from "./languages";
 import { speakerLabel } from "./speaker-picker";
@@ -445,7 +445,11 @@ const rawReady = listen("rt://raw", ({ payload }) => {
   if (rawLog.value.length > 300) rawLog.value.splice(0, rawLog.value.length - 300);
 });
 
-export type Source = { kind: "device"; id: string; record?: boolean; format?: "wav" | "mp3" } | { kind: "file"; path: string };
+/** What a session listens to: one endpoint, the microphone and system audio together, or a file. */
+export type Source =
+  | { kind: "device"; id: string; record?: boolean; format?: RecordingFormat }
+  | { kind: "mix"; micId: string; sysId: string; record?: boolean; format?: RecordingFormat }
+  | { kind: "file"; path: string };
 
 /**
  * The user said who: every line that read `from` now reads `to`, in the visible window and in

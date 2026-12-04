@@ -1,14 +1,24 @@
 import { computed, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
-import { activeKey, settings } from "./store";
+import { activeKey, settings, type RecordingFormat } from "./store";
 import { canSpeak, langName, languageCodes, PROTOCOLS, targetCodes, VOICE_LISTS, voiceLabel } from "./languages";
 import { locale } from "./i18n";
 import { tw } from "./s2t";
 import { caps } from "./platform";
-import { current, detectedLang, errorMsg, fileProgress, isRunning, lines, rawLog, speaking, start, status, stop, warnMsg } from "./stream";
+import { current, detectedLang, errorMsg, fileProgress, isRunning, lines, rawLog, speaking, start, status, stop, warnMsg, type Source } from "./stream";
 
-/** Which audio the session reads. */
-export type SourceKind = "mic" | "system" | "file";
+export {
+  captureModeOf,
+  endpointShared,
+  fallbackDevice,
+  nextCapture,
+  sourceOf,
+  withRecording,
+  type Capture,
+  type SourceKind,
+  type SourceSelection,
+} from "./source";
+import { captureModeOf, endpointShared, fallbackDevice, nextCapture, sourceOf, withRecording, type SourceKind } from "./source";
 export { AUDIO_EXT } from "./options";
 
 /**
@@ -19,24 +29,83 @@ export { AUDIO_EXT } from "./options";
  * for exactly the same answers, and a per-protocol rule written twice is a rule that drifts.
  */
 export function useSession(rememberSource = true) {
-  // The phone's choice survives launches (localStorage, not settings.json: the desktop
-  // keeps its own tab state and the Rust Settings would only ignore a foreign field).
-  const saved = rememberSource ? localStorage.getItem("sourceKind") : null;
-  const sourceKind = ref<SourceKind>(saved === "system" || saved === "file" ? saved : "mic");
-  if (rememberSource) watch(sourceKind, (v) => localStorage.setItem("sourceKind", v));
+  // Which path each session listens to is a setting, so the pair from last time comes back on
+  // its own. Only the file mode has nothing to remember itself with, so the phone keeps that
+  // one in localStorage.
+  const fileMode = ref(rememberSource && localStorage.getItem("sourceKind") === "file");
+  const micOn = computed(() => !fileMode.value && settings.capMic);
+  const systemOn = computed(() => !fileMode.value && settings.capSystem);
+  const sourceKind = computed<SourceKind>({
+    get: () => captureModeOf({ mic: micOn.value, system: systemOn.value, file: fileMode.value }),
+    set: (kind) => {
+      fileMode.value = kind === "file";
+      if (kind === "file") return;
+      settings.capMic = kind !== "system";
+      settings.capSystem = kind !== "mic";
+    },
+  });
+  // Only the file mode needs remembering here: the pair of live paths is already a setting, and
+  // settings are shared, so mirroring them would write the other shell's choices too.
+  if (rememberSource) watch(fileMode, (file) => localStorage.setItem("sourceKind", file ? "file" : "live"));
   const devices = ref<{ id: string; name: string; loopback: boolean }[]>([]);
-  const deviceId = ref("");
+  /** Each path keeps its own endpoint, so the meeting pair survives a restart. */
+  const micDeviceId = computed({
+    get: () => settings.capMicDevice,
+    set: (id: string) => (settings.capMicDevice = id),
+  });
+  const systemDeviceId = computed({
+    get: () => settings.capSystemDevice,
+    set: (id: string) => (settings.capSystemDevice = id),
+  });
+  /** The endpoint of whichever single path is on — what a one-picker shell reads and writes. */
+  const deviceId = computed({
+    get: () => (sourceKind.value === "system" ? settings.capSystemDevice : settings.capMicDevice),
+    set: (id: string) => {
+      if (sourceKind.value === "system") settings.capSystemDevice = id;
+      else settings.capMicDevice = id;
+    },
+  });
   const filePath = ref("");
   const level = ref(0);
 
   /* ---------- audio devices ---------- */
-  // Where loopback is unavailable (Linux), the "system audio" tab still lists ordinary inputs:
+  // Where loopback is unavailable (Linux), the "system audio" path still lists ordinary inputs:
   // the user routes our recording stream to a monitor source outside the app.
-  const wantLoopback = computed(() => sourceKind.value === "system" && caps.value.loopback);
-  const visibleDevices = computed(() => devices.value.filter((d) => d.loopback === wantLoopback.value));
+  const loopbackFor = (kind: "mic" | "system") => kind === "system" && caps.value.loopback;
+  const option = (d: { id: string; name: string }) => ({ value: d.id, label: d.name });
+  const micDevices = computed(() => devices.value.filter((d) => !d.loopback));
+  const systemDevices = computed(() => devices.value.filter((d) => d.loopback === caps.value.loopback));
+  const visibleDevices = computed(() => (sourceKind.value === "system" ? systemDevices.value : micDevices.value));
   const fileName = computed(() => filePath.value.split(/[\\/]/).pop() ?? "");
-  const deviceOptions = computed(() => visibleDevices.value.map((d) => ({ value: d.id, label: d.name })));
-  const canStart = computed(() => (sourceKind.value === "file" ? !!filePath.value : !!deviceId.value));
+  const deviceOptions = computed(() => visibleDevices.value.map(option));
+  const micOptions = computed(() => micDevices.value.map(option));
+  const systemOptions = computed(() => systemDevices.value.map(option));
+  /** Both paths on one endpoint: allowed, but the microphone then hears the far end. */
+  const sameEndpoint = computed(() => endpointShared(settings.capMicDevice, settings.capSystemDevice));
+  const canStart = computed(() =>
+    sourceKind.value === "file"
+      ? !!filePath.value
+      : sourceKind.value === "mix"
+        ? !!settings.capMicDevice && !!settings.capSystemDevice
+        : !!deviceId.value
+  );
+
+  /** Both paths are switches, so toggling one leaves the other where it was. */
+  function toggleCapture(kind: "mic" | "system") {
+    const next = nextCapture({ mic: settings.capMic, system: settings.capSystem, file: fileMode.value }, kind);
+    settings.capMic = next.mic;
+    settings.capSystem = next.system;
+    fileMode.value = next.file;
+  }
+
+  /** What the backend is asked to open, following whichever paths are on. */
+  function buildSource(): Source {
+    return withRecording(
+      sourceOf(sourceKind.value, settings.capMicDevice, settings.capSystemDevice, filePath.value),
+      sourceKind.value === "mic" ? settings.recordMic : settings.recordSystem,
+      settings.recordFormat
+    );
+  }
 
   async function refreshDevices() {
     devices.value = await invoke("list_devices");
@@ -45,9 +114,15 @@ export function useSession(rememberSource = true) {
 
   async function pickDefaultDevice() {
     if (sourceKind.value === "file") return;
-    if (visibleDevices.value.some((d) => d.id === deviceId.value)) return;
-    const preferred = await invoke<string | null>("default_device", { loopback: wantLoopback.value });
-    deviceId.value = preferred ?? visibleDevices.value[0]?.id ?? "";
+    for (const kind of ["mic", "system"] as const) {
+      const on = kind === "mic" ? micOn.value : systemOn.value;
+      if (!on) continue;
+      const preferred = await invoke<string | null>("default_device", { loopback: loopbackFor(kind) });
+      const remembered = kind === "mic" ? settings.capMicDevice : settings.capSystemDevice;
+      const chosen = fallbackDevice(devices.value, remembered, loopbackFor(kind), preferred);
+      if (kind === "mic") settings.capMicDevice = chosen;
+      else settings.capSystemDevice = chosen;
+    }
   }
 
   watch(sourceKind, pickDefaultDevice);
@@ -166,15 +241,14 @@ export function useSession(rememberSource = true) {
     }
     if (!activeKey().trim()) return false;
     if (guards && !(await guards())) return false;
-    await start(
-      sourceKind.value === "file" ? { kind: "file", path: filePath.value } : { kind: "device", id: deviceId.value },
-      settings.speak && !speakBlocked.value
-    );
+    await start(buildSource(), settings.speak && !speakBlocked.value);
     return true;
   }
 
   return {
-    sourceKind, devices, deviceId, filePath, level, fileName, deviceOptions, canStart,
+    sourceKind, devices, deviceId, micDeviceId, systemDeviceId, micOptions, systemOptions,
+    micOn, systemOn, sameEndpoint, toggleCapture, buildSource,
+    filePath, level, fileName, deviceOptions, canStart,
     refreshDevices, pickDefaultDevice, pollLevel,
     langCodes, sourceMode, langOptions, sourceLangOptions, targetLangOptions, hub, canTwoWay, twoWay,
     voiceList, voiceOptions, speakBlocked, speakNever, statusKey,

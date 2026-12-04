@@ -105,6 +105,13 @@ export interface Settings {
   model: string;
   /** Off by default: translations are private, so nothing hits the disk unless asked. */
   history: boolean;
+  /** Which live paths a session listens to. Both on is the meeting case: the microphone
+   *  hears us, system audio hears the far end, and the two are mixed into one stream. */
+  capMic: boolean;
+  capSystem: boolean;
+  /** Each path remembers its own endpoint, so the pair from last time comes back. */
+  capMicDevice: string;
+  capSystemDevice: string;
   /** Save the full microphone input as one file per run. */
   recordMic: boolean;
   /** Save the captured system audio as one file per run. */
@@ -168,6 +175,10 @@ export const settings = reactive<Settings>({
   targetLang: "en",
   model: MODEL_QWEN3_8,
   history: false,
+  capMic: true,
+  capSystem: false,
+  capMicDevice: "",
+  capSystemDevice: "",
   recordMic: false,
   recordSystem: false,
   recordFormat: "wav",

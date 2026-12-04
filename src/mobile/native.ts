@@ -1,3 +1,4 @@
+import type { SourceKind } from "../core/session";
 import { reactive } from "vue";
 import { droid } from "./perms";
 import { t } from "../core/i18n";
@@ -36,8 +37,11 @@ export async function showOverlay(show: boolean) {
   throw new Error(t("overlayStartFailed"));
 }
 export function stopCapture() { if (native.supported) droid?.stopCapture(); }
-export async function beginCapture(kind: "mic" | "system" | "file"): Promise<boolean> {
+export async function beginCapture(kind: SourceKind): Promise<boolean> {
   const bridge = requireBridge();
+  // The phone captures one path at a time: a mix asked for on Android starts with the
+  // microphone, which is the half a phone session cannot do without.
+  if (kind === "mix") kind = "mic";
   if (kind === "system") {
     if (!native.systemSupported) throw new Error(t("systemAudioAndroid10"));
     bridge.requestSystemAudio();

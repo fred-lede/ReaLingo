@@ -10,6 +10,8 @@ const settings = reactive({
   protocol: 'qwen38', model: 'qwen3.8-livetranslate-flash-realtime',
   sourceLang: 'auto', targetLang: 'en', twoWay: false, speak: false,
   voice: 'Tina', savedVoices: {}, history: false,
+  capMic: true, capSystem: false, capMicDevice: '', capSystemDevice: '',
+  recordMic: false, recordSystem: false, recordFormat: 'wav',
 });
 const caps = ref({ os: 'android', loopback: false, keyring: false });
 let key = 'test-key';
@@ -69,7 +71,9 @@ test('desktop source stays transient while the phone retains its remembered sour
     assert.deepEqual(writes, []);
     mobile.sourceKind.value = 'mic';
     await nextTick();
-    assert.deepEqual(writes, [['sourceKind', 'mic']]);
+    // What the phone keeps is the file mode; the live pair lives in settings, which both
+    // instances share, so mirroring it here would record the other shell's choices.
+    assert.deepEqual(writes, [['sourceKind', 'live']]);
   } finally { globalThis.localStorage = previous; }
 });
 
@@ -178,7 +182,8 @@ test('microphone selection prefers the OS default and filters output devices on 
   assert.equal(s.deviceOptions.value.length, 1);
   assert.equal(s.canStart.value, true);
   await s.toggle();
-  assert.deepEqual(calls.find((c) => c.cmd === 'start_stream').args.source, { kind: 'device', id: 'mic|one' });
+  // The phone asks the same question the desktop does; it just has no switch for it.
+  assert.deepEqual(calls.find((c) => c.cmd === 'start_stream').args.source, { kind: 'device', id: 'mic|one', record: false, format: 'wav' });
 });
 
 test('file sessions pass the cached Android path rather than the microphone id', async () => {

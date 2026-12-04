@@ -51,7 +51,7 @@ import {
   currentSessionId,
 } from "../core/stream";
 
-type SourceKind = "mic" | "system" | "file";
+import { captureModeOf, endpointShared, fallbackDevice, nextCapture, sourceOf, withRecording, type SourceKind } from "../core/source";
 
 const win = getCurrentWindow();
 const showSettings = ref(false);
@@ -59,11 +59,45 @@ const showAbout = ref(false);
 const showHistory = ref(false);
 const showSpeakers = ref(false);
 const showDiag = ref(false);
-const sourceKind = ref<SourceKind>("mic");
+/** A file takes the place of the live paths rather than joining them. */
+const fileMode = ref(false);
+const micOn = computed(() => !fileMode.value && settings.capMic);
+const systemOn = computed(() => !fileMode.value && settings.capSystem);
+const sourceKind = computed<SourceKind>({
+  get: () => captureModeOf({ mic: micOn.value, system: systemOn.value, file: fileMode.value }),
+  set: (kind) => {
+    fileMode.value = kind === "file";
+    if (kind === "file") return;
+    settings.capMic = kind !== "system";
+    settings.capSystem = kind !== "mic";
+  },
+});
+function toggleCapture(kind: "mic" | "system") {
+  const next = nextCapture({ mic: settings.capMic, system: settings.capSystem, file: fileMode.value }, kind);
+  settings.capMic = next.mic;
+  settings.capSystem = next.system;
+  fileMode.value = next.file;
+}
 const backendKeys = { detecting: "backendDetecting", metal: "backendMetal", cuda: "backendCuda", cpu: "backendCpu", unknown: "backendUnknown" } as const;
 const backendLabel = (status: BackendStatus) => backendKeys[status];
 const devices = ref<{ id: string; name: string; loopback: boolean }[]>([]);
-const deviceId = ref("");
+/** Each path keeps its own endpoint, so the meeting pair comes back next time. */
+const micDeviceId = computed({
+  get: () => settings.capMicDevice,
+  set: (id: string) => (settings.capMicDevice = id),
+});
+const systemDeviceId = computed({
+  get: () => settings.capSystemDevice,
+  set: (id: string) => (settings.capSystemDevice = id),
+});
+/** The endpoint of whichever single path is on. */
+const deviceId = computed({
+  get: () => (sourceKind.value === "system" ? settings.capSystemDevice : settings.capMicDevice),
+  set: (id: string) => {
+    if (sourceKind.value === "system") settings.capSystemDevice = id;
+    else settings.capMicDevice = id;
+  },
+});
 const filePath = ref("");
 const recordingState = ref<"idle" | "recording" | "saved" | "error">("idle");
 const recordingFile = ref("");
@@ -90,9 +124,9 @@ function cycleTheme() {
 
 // Where loopback is unavailable (Linux), the "system audio" tab still lists ordinary inputs:
 // the user routes our recording stream to a monitor source outside the app.
-const wantLoopback = computed(() => sourceKind.value === "system" && caps.value.loopback);
+const loopbackFor = (kind: "mic" | "system") => kind === "system" && caps.value.loopback;
 const recordableSource = computed(() => sourceKind.value === "mic" ||
-  (sourceKind.value === "system" && caps.value.loopback && (caps.value.os === "macos" || caps.value.os === "windows")));
+  ((sourceKind.value === "system" || sourceKind.value === "mix") && caps.value.loopback && (caps.value.os === "macos" || caps.value.os === "windows")));
 const recordEnabled = computed({
   get: () => sourceKind.value === "mic" ? settings.recordMic : settings.recordSystem,
   set: (enabled: boolean) => {
@@ -100,15 +134,30 @@ const recordEnabled = computed({
     else settings.recordSystem = enabled;
   },
 });
-const visibleDevices = computed(() =>
-  devices.value.filter((d) => d.loopback === wantLoopback.value)
+/** Mixed audio holds both sides, which neither of the two single-source labels says. */
+const recordLabel = computed(() => (sourceKind.value === "mix" ? "recordMix" : sourceKind.value === "mic" ? "recordMic" : "recordSystem"));
+const micDevices = computed(() => devices.value.filter((d) => !d.loopback));
+const systemDevices = computed(() => devices.value.filter((d) => d.loopback === caps.value.loopback));
+const toOption = (d: { id: string; name: string }) => ({ value: d.id, label: d.name });
+const micOptions = computed(() => micDevices.value.map(toOption));
+const systemOptions = computed(() => systemDevices.value.map(toOption));
+const visibleDevices = computed(() => (sourceKind.value === "system" ? systemDevices.value : micDevices.value));
+/** Both paths on one endpoint: a speakerphone does exactly this, so it is allowed. */
+const sameEndpoint = computed(() => endpointShared(settings.capMicDevice, settings.capSystemDevice));
+/** Windows taps the default output only, so reading aloud somewhere else comes back as input. */
+const bleedsSpeak = computed(() =>
+  sourceKind.value === "mix" && caps.value.os === "windows" && settings.speak && settings.mode === "remote"
 );
 const fileName = computed(() => filePath.value.split(/[\\/]/).pop() ?? "");
 const deviceOptions = computed(() =>
   visibleDevices.value.map((d) => ({ value: d.id, label: d.name }))
 );
 const canStart = computed(() => {
-  const sourceOk = sourceKind.value === "file" ? !!filePath.value : visibleDevices.value.some((device) => device.id === deviceId.value);
+  const sourceOk = sourceKind.value === "file"
+    ? !!filePath.value
+    : sourceKind.value === "mix"
+      ? micDevices.value.some((d) => d.id === micDeviceId.value) && systemDevices.value.some((d) => d.id === systemDeviceId.value)
+      : visibleDevices.value.some((device) => device.id === deviceId.value);
   // Local mode: the start button also waits on the hardware probe, so a
   // queued sentence does not sit behind a backend that is still settling.
   if (settings.mode === "local") {
@@ -156,11 +205,15 @@ async function preloadLocalModels() {
 
 async function pickDefaultDevice() {
   if (sourceKind.value === "file") return;
-  if (visibleDevices.value.some((d) => d.id === deviceId.value)) return;
-  const preferred = await invoke<string | null>("default_device", {
-    loopback: wantLoopback.value,
-  });
-  deviceId.value = preferred ?? visibleDevices.value[0]?.id ?? "";
+  for (const kind of ["mic", "system"] as const) {
+    const on = kind === "mic" ? micOn.value : systemOn.value;
+    if (!on) continue;
+    const preferred = await invoke<string | null>("default_device", { loopback: loopbackFor(kind) });
+    const remembered = kind === "mic" ? settings.capMicDevice : settings.capSystemDevice;
+    const chosen = fallbackDevice(devices.value, remembered, loopbackFor(kind), preferred);
+    if (kind === "mic") settings.capMicDevice = chosen;
+    else settings.capSystemDevice = chosen;
+  }
 }
 
 watch(sourceKind, pickDefaultDevice);
@@ -272,7 +325,7 @@ const speakBlocked = computed(() => {
     // deserve different words: only one of them is worth switching language over.
     return speakNever.value ? ("speakNoInterface" as const) : ("speakNoLang" as const);
   }
-  if (caps.value.os === "linux" && sourceKind.value === "system") return "speakLinuxSystem" as const;
+  if (caps.value.os === "linux" && (sourceKind.value === "system" || sourceKind.value === "mix")) return "speakLinuxSystem" as const;
   return null;
 });
 
@@ -289,9 +342,11 @@ async function toggle() {
   recordingFile.value = "";
   recordingError.value = "";
   await start(
-    sourceKind.value === "file"
-      ? { kind: "file", path: filePath.value }
-      : { kind: "device", id: deviceId.value, record: recordableSource.value && recordEnabled.value, format: settings.recordFormat },
+    withRecording(
+      sourceOf(sourceKind.value, settings.capMicDevice, settings.capSystemDevice, filePath.value),
+      recordableSource.value && recordEnabled.value,
+      settings.recordFormat
+    ),
     settings.mode === "remote" && settings.speak && !speakBlocked.value
   );
 }
@@ -681,15 +736,28 @@ watch([lines, current], async () => {
         <div class="side-scroll">
           <!-- audio source -->
           <Card :title="t('srcTitle')">
+            <!-- The two live paths are switches: a meeting listens to both at once. The last
+                 one standing cannot go off, so the pair can never end up hearing nothing. -->
             <div class="seg">
-              <button :class="{ on: sourceKind === 'mic' }" @click="sourceKind = 'mic'">{{ t("srcMic") }}</button>
-              <button :class="{ on: sourceKind === 'system' }" @click="sourceKind = 'system'">{{ t("srcSystem") }}</button>
-              <button :class="{ on: sourceKind === 'file' }" @click="sourceKind = 'file'">{{ t("srcFile") }}</button>
+              <button :class="{ on: micOn }" role="switch" :aria-checked="micOn" :disabled="isRunning()" @click="toggleCapture('mic')">{{ t("srcMic") }}</button>
+              <button :class="{ on: systemOn }" role="switch" :aria-checked="systemOn" :disabled="isRunning()" @click="toggleCapture('system')">{{ t("srcSystem") }}</button>
+              <button :class="{ on: sourceKind === 'file' }" :disabled="isRunning()" @click="sourceKind = 'file'">{{ t("srcFile") }}</button>
             </div>
 
             <template v-if="sourceKind !== 'file'">
               <div class="row">
+                <template v-if="sourceKind === 'mix'">
+                  <div class="col grow">
+                    <span class="mini">{{ t("srcMicDevice") }}</span>
+                    <Picker v-model="micDeviceId" :options="micOptions" :placeholder="t('noDevice')" :disabled="isRunning()" />
+                  </div>
+                  <div class="col grow">
+                    <span class="mini">{{ t("srcSystemDevice") }}</span>
+                    <Picker v-model="systemDeviceId" :options="systemOptions" :placeholder="t('noDevice')" :disabled="isRunning()" />
+                  </div>
+                </template>
                 <Picker
+                  v-else
                   v-model="deviceId"
                   :options="deviceOptions"
                   :placeholder="t('noDevice')"
@@ -705,10 +773,13 @@ watch([lines, current], async () => {
                 <i :style="{ transform: `scaleX(${Math.min(1, level * 1.6)})` }" />
               </div>
               <p v-if="inputTooQuiet" class="hint">{{ t("inputTooQuiet") }}</p>
+              <p v-if="sourceKind === 'mix'" class="hint">{{ t("srcMixHint") }}</p>
+              <p v-if="sourceKind === 'mix' && sameEndpoint" class="hint">{{ t("srcSameEndpoint") }}</p>
+              <p v-if="bleedsSpeak" class="hint">{{ t("srcSpeakBleed") }}</p>
               <template v-if="recordableSource">
                 <label class="line">
-                  <span>{{ t(sourceKind === 'mic' ? "recordMic" : "recordSystem") }}</span>
-                  <button class="sw" role="switch" :aria-label="t(sourceKind === 'mic' ? 'recordMic' : 'recordSystem')" :aria-checked="recordEnabled" :class="{ on: recordEnabled }" :disabled="isRunning()" @click.prevent="recordEnabled = !recordEnabled" />
+                  <span>{{ t(recordLabel) }}</span>
+                  <button class="sw" role="switch" :aria-label="t(recordLabel)" :aria-checked="recordEnabled" :class="{ on: recordEnabled }" :disabled="isRunning()" @click.prevent="recordEnabled = !recordEnabled" />
                 </label>
                 <div v-if="recordEnabled">
                   <span class="mini">{{ t("recordFormat") }}</span>
