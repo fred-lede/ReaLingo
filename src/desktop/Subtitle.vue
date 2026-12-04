@@ -15,7 +15,7 @@ import { initSettings, settings, type SubtitleStyle } from "../core/store";
 import { current, lines } from "../core/stream";
 import { locale, t } from "../core/i18n";
 import { speakerLabel } from "../core/speaker-picker";
-import { centerShift, clampBottom, plateWidth } from "../core/subtitle-fit";
+import { centerShift, clampBottom, initialSpot, plateWidth } from "../core/subtitle-fit";
 import { convertTarget, convertTranscript, type TranscriptStyle } from "../core/convert";
 
 const style = ref<SubtitleStyle>(settings.sub);
@@ -92,14 +92,21 @@ async function restoreRect() {
   const factor = await w.scaleFactor();
   const r = settings.sub.rect;
   if (!r) {
-    // Nothing saved, so the spot from tauri.conf.json stands — on a Mac that lands inside the
-    // Dock's strip, and the text fit below only corrects it once there is text to measure.
-    const pos = await w.outerPosition();
+    // Nothing saved. The spot in tauri.conf.json is one guess at one display, so the first-run
+    // plate is placed from the usable area instead: centred, and clear of the taskbar or Dock.
+    const mon = await currentMonitor();
+    if (!mon) return;
     const size = await w.outerSize();
-    const work = await workBottomLogical();
-    if (work === null) return;
-    const y = Math.round(clampBottom((pos.y + size.height) / factor, work) * factor - size.height);
-    if (y !== pos.y) await w.setPosition(new PhysicalPosition(pos.x, y));
+    const area = {
+      x: mon.workArea.position.x / mon.scaleFactor,
+      y: mon.workArea.position.y / mon.scaleFactor,
+      w: mon.workArea.size.width / mon.scaleFactor,
+      h: mon.workArea.size.height / mon.scaleFactor,
+    };
+    // Both the area and the window are read in this monitor's own pixels, so a HiDPI panel's
+    // scale factor cannot put the plate half off screen.
+    const spot = initialSpot(area, size.width / mon.scaleFactor, size.height / mon.scaleFactor);
+    await w.setPosition(new LogicalPosition(spot.x, spot.y));
     return;
   }
   // The monitor it was parked on may be gone — a docked laptop unplugged, a projector

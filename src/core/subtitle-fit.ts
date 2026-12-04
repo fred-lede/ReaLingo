@@ -48,3 +48,26 @@ export const PLATE_MARGIN = 8;
 export function clampBottom(bottom: number, workBottom: number, margin = PLATE_MARGIN): number {
   return Math.min(bottom, workBottom - margin);
 }
+
+/** A display's usable area in logical px — `monitor.workArea`, already clear of taskbar and Dock. */
+export interface WorkArea {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+/**
+ * Where a plate that has never been moved goes: bottom-centred in the usable area.
+ *
+ * `tauri.conf.json` carries one fixed pixel spot, which is a guess at one display on one OS —
+ * on a wide Windows screen it sits left of centre, and a second monitor's area starts at its own
+ * coordinates. The usable area is what every OS knows, taskbar included, so the first-run spot is
+ * derived from it instead. Once the user drags the plate, the saved spot wins and this is not used.
+ */
+export function initialSpot(work: WorkArea, winW: number, winH: number, margin = PLATE_MARGIN): { x: number; y: number } {
+  return {
+    x: Math.round(work.x + (work.w - winW) / 2),
+    y: Math.round(work.y + work.h - margin - winH),
+  };
+}

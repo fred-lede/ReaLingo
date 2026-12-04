@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
-import { WIDTH_CAP, centerShift, clampBottom, plateWidth } from "../src/core/subtitle-fit.ts";
+import { WIDTH_CAP, centerShift, clampBottom, initialSpot, plateWidth } from "../src/core/subtitle-fit.ts";
 
 test("the plate grows to its text but never past 80% of the display", () => {
   assert.equal(WIDTH_CAP, 0.8);
@@ -43,7 +43,8 @@ test("the overlay window follows that rule, and stays clear of the Dock", () => 
   assert.match(s, /currentMonitor\(/, "the display the plate is on, not the primary one");
   assert.match(s, /workArea/, "its usable area, which is where the Dock is already subtracted");
   assert.match(s, /bottom - wantH/, "the fitted plate is placed from the clamped bottom");
-  assert.equal((s.match(/clampBottom\(/g) ?? []).length, 3, "once per fit, once per restore path");
+  assert.equal((s.match(/clampBottom\(/g) ?? []).length, 2, "once per fit, once per saved spot");
+  assert.match(s, /initialSpot\(/, "a plate that has never been moved is placed from the usable area");
   // Measured off the real styles, so letter-spacing and the two row sizes both count.
   assert.match(s, /class="src measure"/);
   assert.match(s, /class="tgt measure"/);
@@ -53,6 +54,15 @@ test("the overlay window follows that rule, and stays clear of the Dock", () => 
   assert.match(app, /t\("subFitHint"\)/);
   const i18n = readFileSync(new URL("../src/core/i18n.ts", import.meta.url), "utf8");
   assert.equal((i18n.match(/subFitHint:/g) ?? []).length, 3, "one per language dictionary");
+});
+
+test("a plate that has never been moved lands bottom-centred", () => {
+  // The spot in tauri.conf.json is one guess at one Mac; the usable area is what every OS knows.
+  assert.deepEqual(initialSpot({ x: 0, y: 0, w: 1440, h: 836 }, 960, 220), { x: 240, y: 608 });
+  assert.deepEqual(initialSpot({ x: 0, y: 0, w: 1920, h: 1032 }, 960, 220), { x: 480, y: 804 });
+  // A second monitor to the right gets its own centre, negative coordinates included.
+  assert.deepEqual(initialSpot({ x: 1920, y: 0, w: 1920, h: 1080 }, 960, 220), { x: 2400, y: 852 });
+  assert.deepEqual(initialSpot({ x: -1920, y: 0, w: 1920, h: 1080 }, 960, 220), { x: -1440, y: 852 });
 });
 
 test("a plate that would sit on the Dock is lifted to just above it", () => {
