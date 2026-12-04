@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import { t } from "../../core/i18n";
-import { filterOptions, type SearchOption } from "../../core/options";
+import { filterOptions, popWidth, type SearchOption } from "../../core/options";
 
 export type PickerOption = SearchOption & {
   /** Leading image (a vendor mark); `iconMono` inverts it in the dark theme. */
@@ -45,9 +45,12 @@ function place() {
   if (!r) return;
   const below = window.innerHeight - r.bottom;
   const flipUp = below < MAX_POP_H && r.top > below;
+  // The trigger's width is a floor, not the width: the list then sizes to the longest name it
+  // holds, so a device reads in full instead of ellipsising down to the sidebar column.
   popStyle.value = {
     left: `${r.left}px`,
-    width: `${r.width}px`,
+    minWidth: `${r.width}px`,
+    maxWidth: `${popWidth(r.left, r.width, window.innerWidth)}px`,
     ...(flipUp
       ? { bottom: `${window.innerHeight - r.top + 6}px` }
       : { top: `${r.bottom + 6}px` }),
