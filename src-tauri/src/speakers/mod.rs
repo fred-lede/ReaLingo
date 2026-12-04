@@ -143,6 +143,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The model that ships inside the app has to be the one this module looks for, and it has to
+    /// load: a renamed or truncated resource is otherwise only noticed on someone else's machine,
+    /// where the error just says there is no speaker model.
+    #[test]
+    fn the_bundled_speaker_model_is_found_and_loads() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/speaker");
+        let found = model_file(&dir).expect("a speaker embedding model under resources/speaker");
+        let mut engine = crate::local::SpeakerEngine::load(&dir, 0.45).expect("the bundled speaker model loads");
+        // Two seconds of a 220 Hz tone: the window length the live path cuts.
+        let tone: Vec<f32> = (0..16_000 * 2)
+            .map(|i| (i as f32 * 220.0 * std::f32::consts::TAU / 16_000.0).sin() * 0.3)
+            .collect();
+        let vector = engine.embed(&tone).expect("the bundled model embeds speech-length audio");
+        assert_eq!(vector.len(), DIM, "{}", found.display());
+    }
+
     #[test]
     fn the_two_pcm_scales_stay_inside_their_types() {
         assert_eq!(pcm_to_f32(&[0, i16::MAX, i16::MIN])[0], 0.0);

@@ -1,0 +1,25 @@
+Speaker identification model
+============================
+
+`speaker/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.int8.onnx` (9.7 MB)
+SHA-256: 39803910164c1fa9b3416411463b2fa49314393c272b8648966823b2bd6a804a
+
+It is the 3D Speaker `eres2net_base` speaker-embedding model (512-dim, 16 kHz), Apache License 2.0,
+as published by k2-fsa/sherpa-onnx:
+  https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx
+  (the fp32 original, 39.6 MB, SHA-256 f1ee61be04000b50392a63442e5dd9feaea7e81dddd494d3647cf1c3d88a1498)
+
+The shipped file is that model with its weights quantised to int8 by ONNX Runtime 1.32:
+
+  python -c "from onnxruntime.quantization import quantize_dynamic, QuantType; \
+    quantize_dynamic('fp32.onnx', 'int8.onnx', weight_type=QuantType.QInt8)"
+
+Why: the fp32 file would more than triple the download (the app's dmg is 17 MB). Measured on 99 s of
+real two-source meeting audio, with identical windows and both models, the scores agree to within a
+few hundredths - 2 s windows: fp32 all-pairs mean 0.167 / max 0.897, int8 mean 0.160 / max 0.885 -
+so the 0.45 matching threshold keeps the meaning it was measured with. Re-measure with
+`REALINGO_PROBE_AUDIO=… REALINGO_PROBE_MODEL=…` before changing that threshold again.
+
+The upstream license text is Apache-2.0; a copy ships alongside this notice as `RUSTY-MP3-LICENSE.txt`.
+The pyannote segmentation model used only by the offline whole-file pass is deliberately not bundled:
+its redistribution terms are not as clear as this model's, and nothing in the shipped app calls it yet.

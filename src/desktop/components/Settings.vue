@@ -344,7 +344,7 @@ const advancedOpen = !!settings.url;
           </div>
           <div class="field">
             <span class="label">{{ t("speakerModel") }}</span>
-            <code class="endpoint">{{ settings.speakerModelPath || t("modelNotSelected") }}</code>
+            <code class="endpoint">{{ settings.speakerModelPath || t("speakerModelBuiltIn") }}</code>
             <button class="link" :disabled="isRunning()" @click="chooseSpeakerModel">{{ t("chooseModel") }}</button>
           </div>
         </template>
