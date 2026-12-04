@@ -43,9 +43,13 @@ reopen the app and grant it again — the ad-hoc signature differs per version, 
   (Windows, macOS 14.4+, Ubuntu and Android 10+ can capture system audio directly)
 - **Microphone and system audio together** (desktop): in a call, what you say and what the far end says land
   in one transcript. Each path remembers its own device, so the pair from the last session comes back, and the
-  two levels balance themselves. The recording saved in that mode is stereo (left = system audio, right =
-  microphone), and every line is marked This side / Remote — or by name once a speaker is recognised. A USB
-  speakerphone can serve both paths, with the caveat that the microphone then hears the far end too
+  two levels balance themselves. With local models **each path is recognised on its own**: when both sides talk
+  you get two lines, each one the complete sentence from its own path rather than a garbled blend. A pair that
+  turns out to be the same device falls back to one mixed stream and the app says why. A cloud session is still
+  one mixed stream — recognising each path apart is the next phase. The recording saved in that mode is stereo
+  (left = system audio, right = microphone), and every line is marked This side / Remote — or by name once a
+  speaker is recognised. A USB speakerphone can serve both paths, with the caveat that the microphone then
+  hears the far end too
 - **Six APIs to choose from**: Alibaba Cloud Model Studio Qwen3.8 (60 languages, default), Qwen3.5
   (60), OpenAI `gpt-realtime-translate` (13 output languages), Google Gemini Live Translate
   (76), Volcengine Doubao Simultaneous Interpretation 2.0 (20; one side of every pair must be
