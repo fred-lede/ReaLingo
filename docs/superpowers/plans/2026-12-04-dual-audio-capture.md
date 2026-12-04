@@ -39,7 +39,7 @@
 **Files:**
 - Create: `src-tauri/src/audio/mix.rs`
 - Modify: `src-tauri/src/audio/mod.rs`（`mod mix;` + `pub use mix::{MixedChunk, Sides, Side};`）
-- Test: 同檔 `#[cfg(test)] mod tests`（本專案 Rust 單元測試都放在被测模組內）
+- Test: 同檔 `#[cfg(test)] mod tests`（本專案 Rust 單元測試都放在被測模組內）
 
 **Interfaces:**
 - Consumes: 無（不依賴其他 task）
@@ -73,7 +73,7 @@ Expected: 3 pass
 
 - [ ] **Step 5: 寫失敗測試（洩漏閘、飽和相加、配對與漂移）**
 
-- `the_microphone_path_is_gated_when_the_speaker_is_bleeding_back`：連續喂 `push_sys` 響（RMS≈0.3）、`push_mic` 輕（RMS≈0.05，小於 sys RMS / `LEAK_MARGIN`）→ 输出的 `mixed` 與 `sys` 差異 < 2 LSB（麥克風幾乎沒加入）；把 mic 換成明显更響（RMS≈0.35）→ `mixed` 明顯不等於 `sys`。
+- `the_microphone_path_is_gated_when_the_speaker_is_bleeding_back`：連續喂 `push_sys` 響（RMS≈0.3）、`push_mic` 輕（RMS≈0.05，小於 sys RMS / `LEAK_MARGIN`）→ 輸出的 `mixed` 與 `sys` 差異 < 2 LSB（麥克風幾乎沒加入）；把 mic 換成明顯更響（RMS≈0.35）→ `mixed` 明顯不等於 `sys`。
 - `headphones_change_nothing`：兩路 RMS 相近（都 ~0.1）→ 兩路都加入（`mixed` 與兩路之和相符）。
 - `summing_two_paths_does_not_wrap_around`：兩路都是 i16::MAX 的 chunk → `mixed` 每樣本仍是 i16::MAX（飽和，不變負）。
 - `a_pair_is_emitted_only_when_both_sides_have_a_chunk`：只喂 mic → `push_mic` 全部回 `None`；補一個 sys → 該次回 `Some`，`start_ms` 依序 0、100、200…。
@@ -152,7 +152,7 @@ Expected: 編譯失敗 `variant not found` 或断言失敗
 
 - [ ] **Step 4: 加 `start_mix` 的單元測試（不需要真裝置）**
 
-把「兩條 chunk 流 → 混合輸出 + `Sides` 內容」的核心抽成 `fn run_mixer(mic: Vec<Vec<i16>>, sys: Vec<Vec<i16>>, sides: &mut Sides) -> Vec<MixedChunk>`（`audio/mod.rs` private），測試 `mixed_pairs_reach_the_session_in_order_and_both_sides_are_kept`：喂 Task 1 測試用過的兩組振幅 → 输出 chunk 數與 `sides.side_of()` 的勝負符合預期。`start_mix` 的真實裝置部分靠這個核心 + 手動驗收，不寫裝置測試（沒有 CI 裝置）。
+把「兩條 chunk 流 → 混合輸出 + `Sides` 內容」的核心抽成 `fn run_mixer(mic: Vec<Vec<i16>>, sys: Vec<Vec<i16>>, sides: &mut Sides) -> Vec<MixedChunk>`（`audio/mod.rs` private），測試 `mixed_pairs_reach_the_session_in_order_and_both_sides_are_kept`：喂 Task 1 測試用過的兩組振幅 → 輸出 chunk 數與 `sides.side_of()` 的勝負符合預期。`start_mix` 的真實裝置部分靠這個核心 + 手動驗收，不寫裝置測試（沒有 CI 裝置）。
 
 Run: 同上 filter `audio::`
 Expected: PASS
