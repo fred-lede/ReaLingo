@@ -14,6 +14,7 @@ import { initSettings, settings, type SubtitleStyle } from "../core/store";
 import { current, lines } from "../core/stream";
 import { locale, t } from "../core/i18n";
 import { speakerLabel } from "../core/speaker-picker";
+import { centerShift, plateWidth } from "../core/subtitle-fit";
 import { convertTarget, convertTranscript, type TranscriptStyle } from "../core/convert";
 
 const style = ref<SubtitleStyle>(settings.sub);
@@ -25,10 +26,17 @@ const uiLocale = ref<string>(locale.value);
  *  reads Traditional in the overlay even when the model answered in Simplified. */
 const targetLang = ref<string>(settings.targetLang);
 const barEl = ref<HTMLElement | null>(null);
+/** The text measured one-line-wide, off the same classes the rows use: this is what sizes the window. */
+const measureSrc = ref<HTMLElement | null>(null);
+const measureTgt = ref<HTMLElement | null>(null);
+/** Set by a real mouse-down on the plate: a window resize from the text growing is not a drag. */
+let dragged = false;
+/** While the main window has asked for the plate to be movable, it reports the end of a drag. */
+const moving = ref(false);
 
 onMounted(async () => {
   // Before the await: a failure loading settings must not also cost us the height fit.
-  if (barEl.value) new ResizeObserver(() => void fitHeight()).observe(barEl.value);
+  if (barEl.value) new ResizeObserver(() => void fitPlate()).observe(barEl.value);
   // Read-only mirror: the main window owns persistence, this one just follows it.
   await initSettings(false);
   style.value = settings.sub;
@@ -59,6 +67,12 @@ function saveRect() {
     const p = await w.outerPosition();
     const s = await w.outerSize();
     await emitTo("main", "sub://patch", { rect: { x: p.x, y: p.y, w: s.width, h: s.height } });
+    // A drag the user made, now settled: the main window locks the plate back, so the
+    // click-through default comes back on its own without them finding the switch again.
+    if (moving.value && dragged) {
+      dragged = false;
+      void emitTo("main", "sub://moved", { x: p.x, y: p.y });
+    }
   }, 600);
 }
 
@@ -87,18 +101,16 @@ async function restoreRect() {
 const MIN_H = 110;
 
 /**
- * The window has a fixed height, so a long sentence simply overflows its top edge and the
- * start of the line is lost — the window boundary clips it, and no amount of CSS inside
- * can bring it back. Grow the window to the text instead, pinning the bottom edge so the
- * bar stays where the user parked it and only the top climbs.
- *
- * This does mean a height the user set by dragging is overridden on the next sentence.
- * Width is left alone, which is the dimension that actually decides how the text wraps.
+ * Both window edges follow the text: the height so a sentence never runs off the top, the
+ * width so it does not fall off the sides either (`plateWidth` caps it at 80% of the display,
+ * and the rows wrap to two lines below that). The bottom edge is pinned and the plate keeps
+ * its centre, so fitting never moves the bar out from under the user — though a size they set
+ * by dragging is still overridden by the next sentence.
  */
 let fitting = false;
-async function fitHeight() {
+async function fitPlate() {
   const el = barEl.value;
-  if (fitting || !el) return;
+  if (fitting || !el || empty.value) return;
   fitting = true;
   try {
     const w = getCurrentWindow();
@@ -106,14 +118,22 @@ async function fitHeight() {
     const pos = (await w.outerPosition()).toLogical(factor);
     const size = (await w.outerSize()).toLogical(factor);
     // .wrap's padding, which sits outside the measured bar.
-    const want = Math.min(
+    const wantH = Math.min(
       Math.max(Math.ceil(el.scrollHeight) + 16, MIN_H),
       Math.round(screen.availHeight * 0.6)
     );
+    // `screen` here is the display this webview is on, which is the one the user is reading
+    // the subtitles against — on a docked laptop that is the projector, not the built-in panel.
+    const wantW = plateWidth(
+      Math.max(measureSrc.value?.offsetWidth ?? 0, measureTgt.value?.offsetWidth ?? 0),
+      screen.availWidth,
+    );
     // Sub-pixel churn would fire a window call on every frame of the live transcript.
-    if (Math.abs(want - size.height) < 2) return;
-    await w.setSize(new LogicalSize(size.width, want));
-    await w.setPosition(new LogicalPosition(pos.x, pos.y + size.height - want));
+    if (Math.abs(wantH - size.height) < 2 && Math.abs(wantW - size.width) < 2) return;
+    await w.setSize(new LogicalSize(wantW, wantH));
+    await w.setPosition(
+      new LogicalPosition(pos.x + centerShift(size.width, wantW), pos.y + size.height - wantH),
+    );
   } finally {
     fitting = false;
   }
@@ -121,7 +141,7 @@ async function fitHeight() {
 
 // Font size changes the text height without changing the line count, so the observer alone
 // can miss it on the frame the new size lands.
-watch(() => [style.value.srcSize, style.value.tgtSize, style.value.grow], () => void fitHeight());
+watch(() => [style.value.srcSize, style.value.tgtSize, style.value.grow], () => void fitPlate());
 
 /**
  * Ticker mode: a line that still fits stays centred like everywhere else in the overlay;
@@ -133,8 +153,13 @@ watch(() => [style.value.srcSize, style.value.tgtSize, style.value.grow], () => 
  * cannot tell "fits" from "overflows by a little".
  */
 function tail() {
-  if (style.value.grow) return;
-  barEl.value?.querySelectorAll("p").forEach((p) => {
+  barEl.value?.querySelectorAll<HTMLElement>("p").forEach((p) => {
+    if (style.value.grow) {
+      // Capped at two lines, a long sentence still has to show the words being spoken now
+      // rather than its opening, so the ticker's keep-the-tail rule applies vertically too.
+      if (p.scrollHeight > p.clientHeight) p.scrollTop = p.scrollHeight;
+      return;
+    }
     const run = p.querySelector<HTMLElement>(".run");
     const over = !!run && run.offsetWidth > p.clientWidth;
     p.classList.toggle("over", over);
@@ -148,6 +173,12 @@ void listen<SubtitleStyle & { transcribeOnly?: boolean; transcriptStyle?: Transc
   transcriptStyle.value = payload.transcriptStyle ?? transcriptStyle.value;
   uiLocale.value = payload.uiLocale ?? uiLocale.value;
   targetLang.value = payload.targetLang ?? targetLang.value;
+});
+
+// The main window owns the click-through lock, so it also says when the plate may be dragged.
+void listen<{ on: boolean }>("sub://move", ({ payload }) => {
+  moving.value = payload.on;
+  dragged = false;
 });
 
 /**
@@ -218,7 +249,12 @@ const tgtStash = computed(() => convertTarget(live.value ? current.targetStash :
 // be chased separately, after the DOM has the new text.
 watch(
   [src, tgt, srcStash, tgtStash, () => style.value.grow, () => style.value.srcSize, () => style.value.tgtSize, () => style.value.align],
-  () => nextTick(tail)
+  () => nextTick(() => {
+    tail();
+    // A longer sentence can need a wider plate without changing the height at all, which the
+    // observer below cannot see.
+    void fitPlate();
+  })
 );
 
 const showSource = computed(() => (transcribingOnly.value || style.value.mode !== "target") && !!(src.value || srcStash.value));
@@ -259,6 +295,7 @@ const outline = computed(() =>
       :class="{ ticker: !style.grow }"
       :style="barStyle"
       :data-tauri-drag-region="style.locked ? undefined : true"
+      @pointerdown="dragged = true"
     >
       <p v-if="showSource" class="src" :style="{ color: style.srcColor, textShadow: outline }">
         <span class="run">{{ src }}<span class="stash">{{ srcStash }}</span></span>
@@ -267,6 +304,10 @@ const outline = computed(() =>
         <span class="run">{{ tgt }}<span class="stash">{{ tgtStash }}</span></span>
       </p>
       <p v-if="empty" class="ghost">{{ style.locked ? t("subLocked") : t("subTitle") }}</p>
+      <!-- Each row measured one line wide, in its own style: this is the width the window is
+           fitted to. Invisible, out of the flow, never wrapped. -->
+      <span ref="measureSrc" class="src measure" aria-hidden="true">{{ src }}</span>
+      <span ref="measureTgt" class="tgt measure" aria-hidden="true">{{ tgt }}</span>
     </div>
   </div>
 </template>
@@ -289,10 +330,22 @@ const outline = computed(() =>
 }
 
 .bar {
+  position: relative;
   width: 100%;
   padding: 14px 26px;
   border-radius: 18px;
   transition: background 0.2s;
+}
+
+/* Each row measured one line wide, in its own style: this is the width the window is fitted to.
+   Out of the flow and invisible — it exists only for `offsetWidth`. */
+.measure {
+  position: absolute;
+  top: 0;
+  left: 0;
+  visibility: hidden;
+  white-space: pre;
+  pointer-events: none;
 }
 
 /* Unlocked: show where the window is and that it can be dragged. */
@@ -316,6 +369,10 @@ p { margin: 0; line-height: 1.4; word-break: break-word; pointer-events: none; }
 .bar.ticker p { overflow: hidden; }
 .bar.ticker p.over { text-align: left; }
 .bar.ticker .run { display: inline-block; white-space: nowrap; }
+
+/* Two lines of its own size is the most a row grows to. Past that the plate keeps its tail —
+   the words being spoken now — the same way the ticker drops what was already said. */
+.bar:not(.ticker) p { max-height: 2.8em; overflow: hidden; }
 
 /* Unconfirmed tail — still readable over video, but clearly provisional. */
 .stash { opacity: 0.55; }

@@ -105,6 +105,9 @@ const zh = {
   subTicker: "单行滚动",
   subOutline: "文字描边",
   subLock: "锁定（点击穿透）",
+  subMove: "移动字幕",
+  subMoveHint: "按住拖动到定位",
+  subMoveLock: "锁定字幕",
   subLockShort: "点击穿透",
   subLocked: "已锁定 · 在主窗解锁",
 
@@ -565,6 +568,9 @@ const en: typeof zh = {
   subTicker: "One line",
   subOutline: "Text outline",
   subLock: "Lock (click-through)",
+  subMove: "Move overlay",
+  subMoveHint: "Drag it into place",
+  subMoveLock: "Lock overlay",
   subLockShort: "Click-through",
   subLocked: "Locked · unlock in main window",
 
@@ -1025,6 +1031,9 @@ const zhTW: typeof zh = {
   subTicker: "單行滾動",
   subOutline: "文字外框",
   subLock: "鎖定（點擊穿透）",
+  subMove: "移動字幕",
+  subMoveHint: "按住拖曳到定位",
+  subMoveLock: "鎖定字幕",
   subLockShort: "點擊穿透",
   subLocked: "已鎖定 · 在主視窗解鎖",
 

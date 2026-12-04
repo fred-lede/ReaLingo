@@ -339,6 +339,34 @@ async function setOverlayClickThrough(locked: boolean) {
 // here — so it sends the change up and the watch below broadcasts the result back down.
 void listen<Partial<SubtitleStyle>>("sub://patch", ({ payload }) => Object.assign(settings.sub, payload));
 
+/**
+ * Let the bar be dragged without the unlock-then-remember-to-lock dance: one click unlocks it,
+ * and the overlay asks to be locked again once the drag settles. Only a drag the user made
+ * counts — the plate also resizes itself as the sentence grows, and that must not end a move.
+ */
+const movingOverlay = ref(false);
+let lockTimer: number | undefined;
+async function moveOverlay() {
+  if (movingOverlay.value) {
+    await endMove();
+    return;
+  }
+  movingOverlay.value = true;
+  settings.sub.locked = false;
+  await emitTo("subtitle", "sub://move", { on: true });
+}
+async function endMove() {
+  if (!movingOverlay.value) return;
+  movingOverlay.value = false;
+  clearTimeout(lockTimer);
+  settings.sub.locked = true;
+  await emitTo("subtitle", "sub://move", { on: false });
+}
+void listen<{ x: number; y: number }>("sub://moved", () => {
+  clearTimeout(lockTimer);
+  lockTimer = window.setTimeout(() => void endMove(), 1200);
+});
+
 watch(() => settings.sub, pushOverlayStyle, { deep: true });
 watch(() => [settings.mode, settings.transcribeOnly, settings.transcriptStyle, settings.targetLang, locale.value], pushOverlayStyle);
 watch(() => settings.sub.show, showOverlay);
@@ -874,6 +902,15 @@ watch([lines, current], async () => {
               <div class="seg">
                 <button :class="{ on: settings.sub.grow }" @click="settings.sub.grow = true">{{ t("subGrow") }}</button>
                 <button :class="{ on: !settings.sub.grow }" @click="settings.sub.grow = false">{{ t("subTicker") }}</button>
+              </div>
+            </div>
+
+            <div class="line">
+              <span>{{ t("subMove") }}</span>
+              <div class="seg">
+                <button :class="{ on: movingOverlay }" :disabled="!settings.sub.show" @click="moveOverlay">
+                  {{ movingOverlay ? t("subMoveLock") : t("subMoveHint") }}
+                </button>
               </div>
             </div>
 
