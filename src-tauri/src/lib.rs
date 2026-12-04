@@ -45,6 +45,9 @@ pub struct AppState {
     /// commands that read it compile everywhere, they just have nothing to read on a
     /// platform that never labels anything.
     speaker_segments: Mutex<speakers::segments::SegmentTable>,
+    /// Which of the two capture paths each stretch of the running session came from, so a line
+    /// can say whether it was us or the far end. Replaced whole when a session starts.
+    sides: Arc<Mutex<audio::mix::Sides>>,
     /// Anonymous label -> the name the user gave it, for the session being run. Written out
     /// to the history meta line so a saved session shows the names, not `講者 2`.
     speaker_names: Mutex<std::collections::BTreeMap<String, String>>,
@@ -116,6 +119,8 @@ async fn session_health(state: State<'_, AppState>) -> Result<SessionHealth, Str
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Source {
     Device { id: String, #[serde(default)] record: bool, #[serde(default)] format: RecordingFormat },
+    /// The microphone and the machine's own output at the same time — the meeting case.
+    Mix { #[serde(rename = "micId")] mic_id: String, #[serde(rename = "sysId")] sys_id: String, #[serde(default)] record: bool, #[serde(default)] format: RecordingFormat },
     File { path: String },
 }
 
@@ -132,6 +137,11 @@ impl Source {
         match self {
             Self::Device { id, record: true, format }
                 if id.starts_with("mic|") || (cfg!(any(target_os = "macos", windows)) && id.starts_with("sys|")) => Some(match format {
+                RecordingFormat::Wav => "wav",
+                RecordingFormat::Mp3 => "mp3",
+            }),
+            // A meeting is captured on two paths, and the system one only works where loopback does.
+            Self::Mix { format, record: true, .. } if cfg!(any(target_os = "macos", windows)) => Some(match format {
                 RecordingFormat::Wav => "wav",
                 RecordingFormat::Mp3 => "mp3",
             }),
@@ -154,6 +164,29 @@ mod recording_source_tests {
         })).unwrap();
         assert_eq!(old.recording_extension(), Some("wav"));
         assert_eq!(mp3.recording_extension(), Some("mp3"));
+    }
+
+    #[test]
+    fn a_mix_source_names_both_endpoints_and_records_when_asked() {
+        let mix: Source = serde_json::from_value(serde_json::json!({
+            "kind": "mix", "micId": "mic|A", "sysId": "sys|B", "record": true, "format": "mp3"
+        }))
+        .expect("the frontend sends both endpoints for a meeting");
+        let Source::Mix { mic_id, sys_id, .. } = &mix else {
+            panic!("a mix request must carry both ids");
+        };
+        assert_eq!(mic_id, "mic|A");
+        assert_eq!(sys_id, "sys|B");
+        assert_eq!(
+            mix.recording_extension(),
+            cfg!(any(target_os = "macos", windows)).then_some("mp3"),
+            "a meeting recording is stereo, and only where loopback works"
+        );
+        let off: Source = serde_json::from_value(serde_json::json!({
+            "kind": "mix", "micId": "mic|A", "sysId": "sys|B", "record": false
+        }))
+        .unwrap();
+        assert_eq!(off.recording_extension(), None);
     }
 
     #[test]
@@ -286,6 +319,31 @@ fn endpoint_url(settings: Settings) -> String {
     settings.ws_url()
 }
 
+/// Tell the frontend, once per second at most, that capture outran the model. Both live
+/// capture paths need it: a dropped chunk is missing words either way.
+fn watch_dropped(app: AppHandle, stop: Arc<AtomicBool>, dropped: Arc<AtomicU64>) {
+    tauri::async_runtime::spawn(async move {
+        let mut reported = 0;
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let total = dropped.load(Ordering::Relaxed);
+            if total > reported {
+                let delta = total - reported;
+                let _ = app.emit(realtime::RAW_EVENT, serde_json::json!({
+                    "type": "audio.capture_dropped",
+                    "chunks": delta,
+                    "totalChunks": total,
+                }));
+                realtime::note(&app, "warn", format!("Audio input dropped {delta} chunks while processing fell behind"));
+                reported = total;
+            }
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+        }
+    });
+}
+
 #[tauri::command]
 async fn start_stream(
     app: AppHandle,
@@ -303,6 +361,9 @@ async fn start_stream(
     // session's lines would be relabelled by the last one.
     state.speaker_names.lock().unwrap().clear();
     state.cloud_labels.lock().unwrap().clear();
+    // Same for the side timeline: a line from the last session must not decide which side a
+    // window of this one is attributed to.
+    *state.sides.lock().unwrap() = audio::mix::Sides::default();
     realtime::note(&app, "status", "connecting");
     realtime::note(&app, "phase", "capture");
 
@@ -361,7 +422,7 @@ async fn start_stream(
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<i16>>(queue_chunks);
 
     #[cfg(any(target_os = "macos", windows))]
-    let live_capture = matches!(&source, Source::Device { .. });
+    let live_capture = matches!(&source, Source::Device { .. } | Source::Mix { .. });
     let recording_extension = source.recording_extension();
     match source {
         Source::Device { id, .. } => {
@@ -394,27 +455,39 @@ async fn start_stream(
             if let Some(file) = recording_name {
                 let _ = app.emit("audio://recording", serde_json::json!({ "status": "recording", "file": file }));
             }
-            let (app2, stop2) = (app.clone(), stop.clone());
-            tauri::async_runtime::spawn(async move {
-                let mut reported = 0;
-                loop {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                    let total = dropped.load(Ordering::Relaxed);
-                    if total > reported {
-                        let delta = total - reported;
-                        let _ = app2.emit(realtime::RAW_EVENT, serde_json::json!({
-                            "type": "audio.capture_dropped",
-                            "chunks": delta,
-                            "totalChunks": total,
-                        }));
-                        realtime::note(&app2, "warn", format!("Audio input dropped {delta} chunks while processing fell behind"));
-                        reported = total;
-                    }
-                    if stop2.load(Ordering::Relaxed) {
-                        break;
-                    }
-                }
-            });
+            watch_dropped(app.clone(), stop.clone(), dropped.clone());
+        }
+        Source::Mix { mic_id, sys_id, .. } => {
+            // The pair is recorded as two channels, the only way to see afterwards whether the
+            // balance and the gate did what they are supposed to.
+            let recording_path = if let Some(extension) = recording_extension {
+                let dir = PathBuf::from(recordings_dir(app.clone())?);
+                let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                    .map_err(|e| e.to_string())?.as_nanos();
+                Some(dir.join(format!("mix-{stamp}.{extension}")))
+            } else { None };
+            let recording_name = recording_path.as_ref().and_then(|path| path.file_name())
+                .map(|name| name.to_string_lossy().into_owned());
+            let app_recording = app.clone();
+            let capture = audio::start_mix(&mic_id, &sys_id, settings.sample_rate(), tx, state.level.clone(), dropped.clone(), stop.clone(), settings.speak, state.sides.clone(), recording_path,
+                move |result| {
+                    let event = match result {
+                        Ok(path) => serde_json::json!({ "status": "saved", "file": path.file_name().unwrap_or_default().to_string_lossy() }),
+                        Err(error) => {
+                            realtime::note(&app_recording, "warn", format!("Audio recording was not saved: {error}"));
+                            serde_json::json!({ "status": "error", "message": error.to_string() })
+                        }
+                    };
+                    let _ = app_recording.emit("audio://recording", event);
+                })
+                .map_err(|e| e.to_string())?;
+            if let Some(capture) = capture {
+                *state.capture.lock().unwrap() = Some((stop.clone(), capture));
+            }
+            if let Some(file) = recording_name {
+                let _ = app.emit("audio://recording", serde_json::json!({ "status": "recording", "file": file }));
+            }
+            watch_dropped(app.clone(), stop.clone(), dropped.clone());
         }
         Source::File { path } => {
             let path = PathBuf::from(path);

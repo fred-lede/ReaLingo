@@ -1,6 +1,8 @@
 // The mixing layer: two 100 ms streams in, one stream out. Pure data — no cpal, no
 // Tauri — so the balance rule and the leak gate can be tested with numbers.
 
+// The tests describe chunks in samples; the module itself only counts them.
+#[cfg(test)]
 use crate::resample::chunk_samples;
 use std::collections::VecDeque;
 
@@ -25,6 +27,9 @@ pub const LEAK_MARGIN: f32 = 3.0;
 /// How far one side may run ahead of the other before the missing side is padded with
 /// silence instead of holding the output clock back.
 pub const PAIR_AHEAD: usize = 5;
+/// How far back the side timeline reaches. Long enough for a whole meeting turn plus the
+/// voiceprint work that follows it, short enough that a long session does not grow it further.
+pub const DEFAULT_CAP_SECONDS: u64 = 120;
 
 /// Which capture a stretch of audio came from. `Near` is the microphone — the person in
 /// front of the machine — `Far` is what the machine is playing, the other end of a call.
@@ -72,6 +77,14 @@ impl Balance {
             .map(|&s| (s as f32 * self.gain).clamp(-32768.0, 32767.0) as i16)
             .collect()
     }
+}
+
+/// Loudest sample in a chunk, 0..1 - the number the input meter shows.
+pub(crate) fn peak(samples: &[i16]) -> f32 {
+    samples
+        .iter()
+        .map(|&s| (s as f32 / 32768.0).abs())
+        .fold(0.0, f32::max)
 }
 
 /// Mean level of a chunk in 0..1, the unit every rule here is written in.
@@ -231,6 +244,13 @@ struct SideChunk {
 pub struct Sides {
     chunks: VecDeque<SideChunk>,
     cap_chunks: usize,
+}
+
+/// A session's worth of empty timeline - the state a fresh session starts from.
+impl Default for Sides {
+    fn default() -> Self {
+        Self::new(DEFAULT_CAP_SECONDS)
+    }
 }
 
 impl Sides {

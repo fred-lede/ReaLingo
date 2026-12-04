@@ -21,9 +21,9 @@
 //! ([`wasapi`]), macOS to a tap that lists our process as excluded ([`tap`]).
 //! Linux has no such filter, so the frontend does not offer speaking with system audio there.
 
-#[cfg(any(target_os = "android", test))]
-mod mix;
 mod android;
+// The mixer needs no device, so it is compiled everywhere the app can capture audio.
+pub(crate) mod mix;
 // PulseAudio monitoring forks pactl/parec on desktop Linux; Android uses AAudio.
 #[cfg(all(target_os = "linux", not(target_os = "android")))]
 mod pulse;
@@ -321,6 +321,207 @@ where
     Ok(stream)
 }
 
+/// One chunk from either path, or the news that one of them has ended. The pairing rules are
+/// data instead of device callbacks so they can be tested without a microphone on the machine.
+#[derive(Debug)]
+pub enum PathEvent {
+    Mic(Vec<i16>),
+    Sys(Vec<i16>),
+    MicEnded,
+    SysEnded,
+}
+
+/// Pair the two paths into the chunks the model hears and keep both sides on the session's
+/// side timeline, in order.
+///
+/// A path that has ended is answered with silence from then on, so the surviving side pairs
+/// immediately instead of waiting for the mixer's tolerance window: unplugging one source
+/// neither stops the other nor loses what the microphone had already said.
+pub fn run_paths(
+    events: impl IntoIterator<Item = PathEvent>,
+    mixer: &mut mix::Mixer,
+    sides: &mut mix::Sides,
+) -> Vec<mix::MixedChunk> {
+    let mut out = Vec::new();
+    let (mut mic_gone, mut sys_gone) = (false, false);
+    for event in events {
+        let mut keep = |chunk: mix::MixedChunk| {
+            sides.push(chunk.start_ms, &chunk.mic_balanced, &chunk.sys_balanced);
+            out.push(chunk);
+        };
+        match event {
+            PathEvent::Mic(chunk) => {
+                for emitted in mixer.push_mic(&chunk) {
+                    keep(emitted);
+                }
+                if sys_gone {
+                    for emitted in mixer.push_sys(&vec![0i16; chunk.len()]) {
+                        keep(emitted);
+                    }
+                }
+            }
+            PathEvent::Sys(chunk) => {
+                for emitted in mixer.push_sys(&chunk) {
+                    keep(emitted);
+                }
+                if mic_gone {
+                    for emitted in mixer.push_mic(&vec![0i16; chunk.len()]) {
+                        keep(emitted);
+                    }
+                }
+            }
+            PathEvent::MicEnded => {
+                mic_gone = true;
+                for emitted in mixer.drain() {
+                    keep(emitted);
+                }
+            }
+            PathEvent::SysEnded => {
+                sys_gone = true;
+                for emitted in mixer.drain() {
+                    keep(emitted);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Bring up both capture paths and hand the model one mixed stream.
+///
+/// The microphone path never excludes our own voice - it is our voice - while the system path
+/// honours `exclude_self` so a spoken translation is not heard back. The side timeline is
+/// filled as pairs pass, which is how a line later says which side it came from. The optional
+/// stereo file carries the two RAW paths (left = system, right = microphone) and is
+/// deliberately NOT what the model heard: the file exists to show where the levels and the
+/// bleeding are, while the model gets the balanced, gated mix.
+///
+/// Each path writes into its own queue and only this thread writes the session queue, so the
+/// level meter reads the mix rather than whichever path spoke last.
+pub fn start_mix(
+    mic_id: &str,
+    sys_id: &str,
+    rate: u32,
+    tx: Sender<Vec<i16>>,
+    level: InputLevel,
+    dropped: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
+    exclude_self: bool,
+    sides: Arc<std::sync::Mutex<mix::Sides>>,
+    recording_path: Option<PathBuf>,
+    on_recording: impl FnOnce(Result<PathBuf>) + Send + 'static,
+) -> Result<Option<std::thread::JoinHandle<()>>> {
+    let (mic_tx, mut mic_rx) = tokio::sync::mpsc::channel::<Vec<i16>>(32);
+    let (sys_tx, mut sys_rx) = tokio::sync::mpsc::channel::<Vec<i16>>(32);
+    let meter = InputLevel::default();
+    let mic_path = match start(
+        mic_id,
+        rate,
+        mic_tx,
+        meter.clone(),
+        dropped.clone(),
+        stop.clone(),
+        false,
+        None,
+        |_| {},
+    ) {
+        Ok(path) => path,
+        Err(error) => {
+            stop.store(true, Ordering::Relaxed);
+            return Err(error);
+        }
+    };
+    let sys_path = match start(
+        sys_id,
+        rate,
+        sys_tx,
+        meter,
+        dropped.clone(),
+        stop.clone(),
+        exclude_self,
+        None,
+        |_| {},
+    ) {
+        Ok(path) => path,
+        Err(error) => {
+            stop.store(true, Ordering::Relaxed);
+            if let Some(path) = mic_path {
+                let _ = path.join();
+            }
+            return Err(error);
+        }
+    };
+
+    Ok(Some(std::thread::spawn(move || {
+        // Both queues are heard at once so neither backs up while the other is read; a plain
+        // thread is right here because this loop is meant to block for the whole session.
+        tauri::async_runtime::block_on(async move {
+            let mut file = match recording_path {
+                Some(path) => match crate::recording::start(path, rate, 2) {
+                    Ok((tap, finish)) => Some((tap, finish)),
+                    Err(error) => {
+                        eprintln!("[audio] the meeting recording will not be written: {error}");
+                        None
+                    }
+                },
+                None => None,
+            };
+            let mut mixer = mix::Mixer::new(rate);
+            let (mut mic_open, mut sys_open) = (true, true);
+            while mic_open || sys_open {
+                let event = if mic_open && sys_open {
+                    tokio::select! {
+                        chunk = mic_rx.recv() => match chunk {
+                            Some(chunk) => PathEvent::Mic(chunk),
+                            None => { mic_open = false; PathEvent::MicEnded }
+                        },
+                        chunk = sys_rx.recv() => match chunk {
+                            Some(chunk) => PathEvent::Sys(chunk),
+                            None => { sys_open = false; PathEvent::SysEnded }
+                        },
+                    }
+                } else if mic_open {
+                    match mic_rx.recv().await {
+                        Some(chunk) => PathEvent::Mic(chunk),
+                        None => { mic_open = false; PathEvent::MicEnded }
+                    }
+                } else {
+                    match sys_rx.recv().await {
+                        Some(chunk) => PathEvent::Sys(chunk),
+                        None => { sys_open = false; PathEvent::SysEnded }
+                    }
+                };
+                let ended = matches!(event, PathEvent::MicEnded | PathEvent::SysEnded);
+                for chunk in run_paths([event], &mut mixer, &mut sides.lock().unwrap()) {
+                    if let Some((tap, _)) = file.as_mut() {
+                        let mut frames = Vec::with_capacity(chunk.sys.len() * 2);
+                        for (system, microphone) in chunk.sys.iter().zip(chunk.mic.iter()) {
+                            frames.push(*system as f32 / 32768.0);
+                            frames.push(*microphone as f32 / 32768.0);
+                        }
+                        tap.feed(&frames);
+                    }
+                    level.store_peak(mix::peak(&chunk.mixed));
+                    level.store_rms(mix::rms(&chunk.mixed));
+                    if tx.blocking_send(chunk.mixed).is_err() {
+                        dropped.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                if ended {
+                    eprintln!("[audio] one of the two audio sources ended; continuing with the other");
+                }
+            }
+            if let Some((_, finish)) = file {
+                on_recording(finish.complete());
+            }
+            // The two capture threads are stopped by the shared flag like any other session;
+            // joining here would only delay the news that the session is over.
+            drop(sys_path);
+            drop(mic_path);
+        })
+    })))
+}
+
 /// Interleaved device frames -> mono -> model rate -> 100 ms chunks on the channel.
 /// The input level in two forms: the peak, which the meter shows, and a smoothed RMS,
 /// which says whether the input is loud enough to be heard at all.
@@ -432,6 +633,40 @@ pub fn read_levels(level: &InputLevel) -> InputLevels {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One chunk per paired 100 ms, both paths kept: the session hears the sum while the
+    /// side timeline and the recording still get the two originals.
+    #[test]
+    fn mixed_pairs_reach_the_session_in_order_and_both_sides_are_kept() {
+        let chunk = || vec![4_000i16; 1_600];
+        let (mic, sys) = (chunk(), vec![200i16; 1_600]);
+        let mut mixer = mix::Mixer::new(16_000);
+        let mut sides = mix::Sides::new(10);
+        let out = run_paths([PathEvent::Mic(mic.clone()), PathEvent::Sys(sys.clone())], &mut mixer, &mut sides);
+        assert_eq!(out.len(), 1, "one chunk per paired 100 ms");
+        assert_eq!(out[0].mic, mic, "the microphone original is kept");
+        assert_eq!(out[0].sys, sys, "the system original is kept");
+        assert_eq!(out[0].mixed.len(), 1_600);
+        assert_eq!(sides.side_of(0, 100), Some(mix::Side::Near), "the louder path owns the window");
+    }
+
+    /// Unplugging one source must not stop the other or lose what it had already said: a
+    /// closed path reads as silence from then on, and the live path's chunks keep coming.
+    #[test]
+    fn a_path_that_ends_does_not_stop_the_other_one() {
+        let chunk = || vec![4_000i16; 1_600];
+        let mut mixer = mix::Mixer::new(16_000);
+        let mut sides = mix::Sides::new(10);
+        let out = run_paths(
+            [PathEvent::Mic(chunk()), PathEvent::Mic(chunk()), PathEvent::SysEnded, PathEvent::Mic(chunk())],
+            &mut mixer,
+            &mut sides,
+        );
+        assert_eq!(out.iter().map(|c| c.start_ms).collect::<Vec<_>>(), vec![0, 100, 200], "no window is lost");
+        assert!(out.iter().all(|c| c.mic.len() == 1_600));
+        assert_eq!(out[2].sys, vec![0i16; 1_600], "the closed path is silence, not a missing chunk");
+        assert_eq!(sides.side_of(0, 300), Some(mix::Side::Near), "the surviving side is still known");
+    }
 
     #[test]
     fn full_audio_channel_counts_dropped_chunks() {
