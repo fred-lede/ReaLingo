@@ -351,21 +351,21 @@ pub fn run_paths(
         };
         match event {
             PathEvent::Mic(chunk) => {
-                for emitted in mixer.push_mic(&chunk) {
+                if let Some(emitted) = mixer.push_mic(&chunk) {
                     keep(emitted);
                 }
                 if sys_gone {
-                    for emitted in mixer.push_sys(&vec![0i16; chunk.len()]) {
+                    if let Some(emitted) = mixer.push_sys(&vec![0i16; chunk.len()]) {
                         keep(emitted);
                     }
                 }
             }
             PathEvent::Sys(chunk) => {
-                for emitted in mixer.push_sys(&chunk) {
+                if let Some(emitted) = mixer.push_sys(&chunk) {
                     keep(emitted);
                 }
                 if mic_gone {
-                    for emitted in mixer.push_mic(&vec![0i16; chunk.len()]) {
+                    if let Some(emitted) = mixer.push_mic(&vec![0i16; chunk.len()]) {
                         keep(emitted);
                     }
                 }

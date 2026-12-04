@@ -343,6 +343,9 @@ struct SegmentTag {
     speaker: Option<String>,
     segment: Option<u64>,
     side: Option<String>,
+    /// Set instead of `speaker`/`segment` when the label waits for the line to end: the
+    /// audio this part came from, for the group to keep.
+    audio: Option<Vec<f32>>,
 }
 
 impl SegmentTag {
@@ -351,13 +354,55 @@ impl SegmentTag {
             speaker: label.as_ref().map(|label| label.name.clone()),
             segment: label.map(|label| label.segment_id),
             side: side.map(crate::audio::mix::side_key).map(str::to_owned),
+            audio: None,
         }
     }
 
-    /// The name from the labelling pass, the side from the capture timeline.
-    fn join(label: Option<SpeakerLabel>, side: Option<String>) -> Self {
-        Self { speaker: label.as_ref().map(|label| label.name.clone()), segment: label.map(|label| label.segment_id), side }
+    /// The name from the labelling pass, the side from the capture timeline, and the audio
+    /// to measure later when the label has to wait for the line to end.
+    fn join(label: Option<SpeakerLabel>, side: Option<String>, audio: Option<Vec<f32>>) -> Self {
+        Self {
+            speaker: label.as_ref().map(|label| label.name.clone()),
+            segment: label.map(|label| label.segment_id),
+            side,
+            audio,
+        }
     }
+}
+
+/// Whether the label is decided for the whole line on screen or for every VAD window.
+/// Anything but "turn" - including the empty string in a settings file written before the
+/// option existed - keeps the window-by-window behaviour.
+fn label_per_turn(granularity: &str) -> bool {
+    granularity == "turn"
+}
+
+/// In turn mode a part carries its audio to the grouping thread so the whole line can be
+/// measured at once. With labelling off there is nothing to measure, and in window mode the
+/// part was already measured where it stood.
+fn carry_audio(per_turn: bool, labelling: bool, voiceprint: &[f32]) -> Option<Vec<f32>> {
+    (per_turn && labelling).then(|| voiceprint.to_vec())
+}
+
+/// The name for a whole line and the row that keeps its audio. `name` is the engine call,
+/// handed over so the bookkeeping - one row, spanning the line, nothing for an unnamed
+/// voice - can be checked without a model. The row is what the speaker page crops from.
+fn turn_label(
+    audio: Option<&[f32]>,
+    name: impl FnOnce(&[f32]) -> String,
+    table: &mut SegmentTable,
+    start_ms: i64,
+    end_ms: i64,
+) -> Option<(String, u64)> {
+    let audio = audio.filter(|samples| !samples.is_empty())?;
+    let name = name(audio);
+    if name.is_empty() {
+        return None;
+    }
+    let start = start_ms.max(0) as u64;
+    let end = end_ms.max(0) as u64;
+    let id = table.push(&name, start, end, audio.to_vec(), end);
+    Some((name, id))
 }
 
 /// The audio to build a voiceprint from, and the side that supplied it. With no side
@@ -383,15 +428,37 @@ struct PendingGroup {
     parts: Vec<SubtitleSegment>,
     hints: Vec<(String, String)>,
     started: Instant,
+    /// The audio behind the parts, only when the label waits for the line to end. Measuring
+    /// the whole line is what keeps one sentence from arriving with two labels.
+    audio: Option<Vec<f32>>,
+    /// The first part's start and the last part's end, on the session's audio clock.
+    start_ms: i64,
+    end_ms: i64,
 }
 
 impl PendingGroup {
     fn new(id: String, started: Instant) -> Self {
         let input = format!("{id}-input");
-        Self { id, input, parts: Vec::new(), hints: Vec::new(), started }
+        Self { id, input, parts: Vec::new(), hints: Vec::new(), started, audio: None, start_ms: 0, end_ms: 0 }
     }
 
-    fn push(&mut self, part: SubtitleSegment, hints: Vec<(String, String)>) {
+    /// A part arrives with the audio that produced it when the line is measured at the end,
+    /// and with nothing when the window was already measured where it stood.
+    fn absorb(
+        &mut self,
+        part: SubtitleSegment,
+        hints: Vec<(String, String)>,
+        audio: Option<Vec<f32>>,
+        start_ms: i64,
+        end_ms: i64,
+    ) {
+        if self.parts.is_empty() {
+            self.start_ms = start_ms;
+        }
+        self.end_ms = end_ms;
+        if let Some(samples) = audio {
+            self.audio.get_or_insert_with(Vec::new).extend_from_slice(&samples);
+        }
         self.parts.push(part);
         for hint in hints {
             if self.hints.len() < 8 && !self.hints.contains(&hint) {
@@ -660,14 +727,14 @@ impl LocalSession {
         source_lang: &str,
         messages: GroupReceiver<GroupMessage>,
         translation_tx: Option<&Sender<TranslationJob>>,
-        _speaker: Option<&std::sync::Arc<std::sync::Mutex<SpeakerCtx>>>,
-        _segment_table: &std::sync::Mutex<SegmentTable>,
+        speaker: Option<&std::sync::Arc<std::sync::Mutex<SpeakerCtx>>>,
+        segment_table: &std::sync::Mutex<SegmentTable>,
     ) -> Result<(), String> {
         let mut pending_group: Option<PendingGroup> = None;
         let mut turn = 0u64;
         loop {
             if pending_group.as_ref().is_some_and(|group| group.expired(Instant::now(), pace)) {
-                Self::flush_group(app, translation_tx, &mut pending_group)?;
+                Self::flush_group(app, translation_tx, &mut pending_group, speaker, segment_table)?;
             }
             let message = if let Some(group) = &pending_group {
                 let remaining = group.deadline(pace).saturating_duration_since(Instant::now());
@@ -678,12 +745,12 @@ impl LocalSession {
             match message {
                 Ok(GroupMessage::WindowStart) => {
                     if pending_group.as_ref().is_some_and(|group| group.flush_on_window(pace)) {
-                        Self::flush_group(app, translation_tx, &mut pending_group)?;
+                        Self::flush_group(app, translation_tx, &mut pending_group, speaker, segment_table)?;
                     }
                 }
                 Ok(GroupMessage::Segment(part, hints, tag)) => {
                     if pending_group.as_ref().is_some_and(|group| group.expired(Instant::now(), pace)) {
-                        Self::flush_group(app, translation_tx, &mut pending_group)?;
+                        Self::flush_group(app, translation_tx, &mut pending_group, speaker, segment_table)?;
                     }
                     if pending_group.is_none() {
                         turn += 1;
@@ -698,7 +765,9 @@ impl LocalSession {
                     let group = pending_group.as_mut().unwrap();
                     let start_ms = part.start_ms;
                     let end_ms = part.end_ms;
-                    group.push(part, hints);
+                    let (named, segment_id, side, audio) =
+                        (tag.speaker.clone(), tag.segment, tag.side.clone(), tag.audio.clone());
+                    group.absorb(part, hints, audio, start_ms, end_ms);
                     realtime::emit(app, Event {
                         kind: "source",
                         text: group.display_text(),
@@ -706,33 +775,54 @@ impl LocalSession {
                         id: group.input.clone(),
                         span: Span { start_ms: Some(start_ms as u64), end_ms: Some(end_ms as u64) },
                         done: false,
-                        speaker: tag.speaker.clone().unwrap_or_default(),
-                        speaker_segment: tag.segment,
-                        side: tag.side.clone(),
+                        speaker: named.unwrap_or_default(),
+                        speaker_segment: segment_id,
+                        side,
                         ..Default::default()
                     });
                     if transcribe_only || group.ready(Instant::now(), pace) {
-                        Self::flush_group(app, translation_tx, &mut pending_group)?;
+                        Self::flush_group(app, translation_tx, &mut pending_group, speaker, segment_table)?;
                     }
                 }
-                Err(RecvTimeoutError::Timeout) => Self::flush_group(app, translation_tx, &mut pending_group)?,
+                Err(RecvTimeoutError::Timeout) => {
+                    Self::flush_group(app, translation_tx, &mut pending_group, speaker, segment_table)?
+                }
                 Err(RecvTimeoutError::Disconnected) => break,
             }
         }
-        Self::flush_group(app, translation_tx, &mut pending_group)
+        Self::flush_group(app, translation_tx, &mut pending_group, speaker, segment_table)
     }
 
     fn flush_group(
         app: &AppHandle,
         translation_tx: Option<&Sender<TranslationJob>>,
         pending: &mut Option<PendingGroup>,
+        speaker: Option<&std::sync::Arc<std::sync::Mutex<SpeakerCtx>>>,
+        segment_table: &std::sync::Mutex<SegmentTable>,
     ) -> Result<(), String> {
         let Some(group) = pending.take() else { return Ok(()) };
+        // A line measured as a whole is labelled here, when its last part has arrived: one
+        // voice per line on screen, and the library keeps the whole line's audio for a crop.
+        let turn = speaker.and_then(|shared| {
+            let mut ctx = shared.lock().unwrap();
+            let SpeakerCtx { engine, roster } = &mut *ctx;
+            let mut table = segment_table.lock().unwrap();
+            turn_label(
+                group.audio.as_deref(),
+                |samples| engine.label(samples, roster),
+                &mut table,
+                group.start_ms,
+                group.end_ms,
+            )
+        });
+        let (name, segment_id) = turn.map_or((None, None), |(name, id)| (Some(name), Some(id)));
         realtime::emit(app, Event {
             kind: "source",
             text: group.display_text(),
             id: group.input.clone(),
             done: true,
+            speaker: name.unwrap_or_default(),
+            speaker_segment: segment_id,
             ..Default::default()
         });
         if let Some(translation_tx) = translation_tx {
@@ -791,24 +881,34 @@ impl LocalSession {
             &window.samples,
         );
         let tag = SegmentTag::of(None, side);
-        let speaker_label = speaker.map(|shared| {
-            // One guard for both: the engine needs it mutably, the library is read
-            // through the same borrow, and the two fields never fight over it.
-            let mut ctx = shared.lock().unwrap();
-            let SpeakerCtx { engine, roster } = &mut *ctx;
-            let name = engine.label(&voiceprint, roster);
-            // Keep the window's audio under an id so the name on screen can be
-            // assigned or cropped later. `now_ms` is this window's own end: the
-            // age rule drops late arrivals, and local windows are never late.
-            let segment_id = segment_table.lock().unwrap().push(
-                &name,
-                window.offset_ms as u64,
-                window_end_ms as u64,
-                voiceprint.clone(),
-                window_end_ms as u64,
-            );
-            SpeakerLabel { name, segment_id }
-        });
+        // Two ways to name a voice. Per window, every part of a sentence is measured where
+        // it stood. Per turn, the audio is kept and measured once at the end, so one line
+        // carries one label - and the audio behind the whole line is what the speaker page
+        // can crop.
+        let per_turn = label_per_turn(&settings.speaker_granularity);
+        let carry = carry_audio(per_turn, speaker.is_some(), &voiceprint);
+        let speaker_label = if per_turn {
+            None
+        } else {
+            speaker.map(|shared| {
+                // One guard for both: the engine needs it mutably, the library is read
+                // through the same borrow, and the two fields never fight over it.
+                let mut ctx = shared.lock().unwrap();
+                let SpeakerCtx { engine, roster } = &mut *ctx;
+                let name = engine.label(&voiceprint, roster);
+                // Keep the window's audio under an id so the name on screen can be
+                // assigned or cropped later. `now_ms` is this window's own end: the
+                // age rule drops late arrivals, and local windows are never late.
+                let segment_id = segment_table.lock().unwrap().push(
+                    &name,
+                    window.offset_ms as u64,
+                    window_end_ms as u64,
+                    voiceprint.clone(),
+                    window_end_ms as u64,
+                );
+                SpeakerLabel { name, segment_id }
+            })
+        };
         let raw_segments = segments.len();
         let tail = &window.samples[window.samples.len().saturating_sub(HOP)..];
         let tail_rms = (tail.iter().map(|sample| sample * sample).sum::<f32>()
@@ -861,7 +961,7 @@ impl LocalSession {
                 start_ms: segment.start_ms,
                 end_ms: segment.end_ms,
                 text: matched.text,
-            }, matched.hints, SegmentTag::join(speaker_label.clone(), tag.side.clone()))).map_err(|_| "Translation grouping worker stopped".to_string())?;
+            }, matched.hints, SegmentTag::join(speaker_label.clone(), tag.side.clone(), carry.clone()))).map_err(|_| "Translation grouping worker stopped".to_string())?;
         }
         let _ = app.emit(realtime::RAW_EVENT, serde_json::json!({
             "type": "local.asr",
@@ -929,10 +1029,92 @@ impl LocalSession {
 
 #[cfg(test)]
 mod tests {
-    use super::{backend_event, initial_backend_events, collapse_repeated_asr_segments, committable, hop_for_queue, trim_repeated_prefix, asr_language, target_is_chinese, label_source, PendingGroup, SegmentTag, SpeechSegmenter, SubtitleSegment, HOP, RATE};
+    use super::{backend_event, initial_backend_events, collapse_repeated_asr_segments, committable, hop_for_queue, trim_repeated_prefix, asr_language, target_is_chinese, label_source, label_per_turn, carry_audio, turn_label, PendingGroup, SegmentTable, SegmentTag, SpeechSegmenter, SubtitleSegment, HOP, RATE};
     use crate::{config::{GlossaryEntry, TranslationPace}, local::glossary::GlossaryMatcher};
     use crate::local::backend_status::BackendStatus;
     use std::time::{Duration, Instant};
+
+    /// The setting says "turn" or it does not. Anything else - including the empty string a
+    /// settings file saved before the option existed holds - keeps one label per VAD window.
+    #[test]
+    fn only_the_turn_setting_moves_the_label_to_the_whole_line() {
+        assert!(label_per_turn("turn"));
+        assert!(!label_per_turn("vad"));
+        assert!(!label_per_turn(""));
+    }
+
+    /// Only a line that will be measured at the end carries its audio: buffering it in the
+    /// other two cases would keep samples nobody asks for.
+    #[test]
+    fn audio_travels_only_for_a_turn_that_will_be_labelled() {
+        assert_eq!(carry_audio(true, true, &[1.0, 2.0]).as_deref(), Some([1.0f32, 2.0].as_slice()));
+        assert!(carry_audio(false, true, &[1.0]).is_none());
+        assert!(carry_audio(true, false, &[1.0]).is_none());
+    }
+
+    /// A line measured as a whole leaves exactly one row in the segment table: the speaker
+    /// page crops from that row, so one row per window would offer the same voice twice.
+    #[test]
+    fn a_turn_becomes_one_row_spanning_the_whole_line() {
+        let mut table = SegmentTable::default();
+        let audio = vec![0.5f32; 400];
+        let label = turn_label(Some(&audio), |_| "speaker#1".to_owned(), &mut table, 1_000, 3_500);
+        let (name, id) = label.expect("a named voice carries a row");
+        assert_eq!(name, "speaker#1");
+        let row = table.get(id).expect("the whole line's audio is kept for a crop");
+        assert_eq!((row.start_ms, row.end_ms), (1_000, 3_500));
+        assert_eq!(row.samples.len(), 400);
+        assert_eq!(table.len(), 1);
+    }
+
+    /// Nothing was measured when the line carried no audio, and a voice that could not be
+    /// named leaves no row behind for the page to offer.
+    #[test]
+    fn a_line_without_audio_or_name_keeps_no_row() {
+        let mut table = SegmentTable::default();
+        assert!(turn_label(None, |_| "speaker#1".to_owned(), &mut table, 0, 500).is_none());
+        let audio = vec![0.1f32; 100];
+        assert!(turn_label(Some(&audio), |_| String::new(), &mut table, 0, 500).is_none());
+        assert_eq!(table.len(), 0);
+    }
+
+    /// The line on screen is one group, so measuring the group is what stops the label
+    /// changing part-way through a sentence. The audio has to be kept until the group ends.
+    #[test]
+    fn a_turn_group_holds_every_part_s_audio_and_the_span_it_covers() {
+        let mut group = PendingGroup::new("local-1".to_owned(), Instant::now());
+        group.absorb(
+            SubtitleSegment { start_ms: 1_000, end_ms: 2_000, text: "a".to_owned() },
+            Vec::new(),
+            Some(vec![1.0, 2.0]),
+            1_000,
+            2_000,
+        );
+        group.absorb(
+            SubtitleSegment { start_ms: 2_000, end_ms: 3_500, text: "b".to_owned() },
+            Vec::new(),
+            Some(vec![3.0]),
+            2_000,
+            3_500,
+        );
+        assert_eq!(group.audio.as_deref(), Some([1.0f32, 2.0, 3.0].as_slice()));
+        assert_eq!((group.start_ms, group.end_ms), (1_000, 3_500));
+    }
+
+    /// Window mode buffers nothing: the label was already decided when the part arrived.
+    #[test]
+    fn a_window_group_buffers_no_audio() {
+        let mut group = PendingGroup::new("local-1".to_owned(), Instant::now());
+        group.absorb(
+            SubtitleSegment { start_ms: 0, end_ms: 500, text: "a".to_owned() },
+            Vec::new(),
+            None,
+            0,
+            500,
+        );
+        assert!(group.audio.is_none());
+        assert_eq!((group.start_ms, group.end_ms), (0, 500));
+    }
 
     /// A voiceprint has to be measured from the path that carried the voice: the threshold
     /// was calibrated on single-source audio, and a far-end voice that leaks into the local
@@ -1056,11 +1238,17 @@ mod tests {
             } else {
                 Vec::new()
             };
-            group.push(SubtitleSegment {
-                start_ms: index as i64 * 1_000,
-                end_ms: (index as i64 + 1) * 1_000,
-                text: text.into(),
-            }, hints);
+            group.absorb(
+                SubtitleSegment {
+                    start_ms: index as i64 * 1_000,
+                    end_ms: (index as i64 + 1) * 1_000,
+                    text: text.into(),
+                },
+                hints,
+                None,
+                index as i64 * 1_000,
+                (index as i64 + 1) * 1_000,
+            );
         }
         assert_eq!(group.display_text(), "so that's where I went to school\nfor MIT\nfor bachelors, masters and PhD");
         assert_eq!(group.translation_text(), "so that's where I went to school for MIT for bachelors, masters and PhD");
@@ -1073,10 +1261,10 @@ mod tests {
     fn translation_group_flushes_on_sentence_or_two_second_timeout() {
         let now = Instant::now();
         let mut group = PendingGroup::new("local-1".into(), now);
-        group.push(SubtitleSegment { start_ms: 0, end_ms: 1_000, text: "for MIT".into() }, Vec::new());
+        group.absorb(SubtitleSegment { start_ms: 0, end_ms: 1_000, text: "for MIT".into() }, Vec::new(), None, 0, 1_000);
         assert!(!group.ready(now + Duration::from_millis(1_999), TranslationPace::Fast));
         assert!(group.ready(now + Duration::from_secs(2), TranslationPace::Fast));
-        group.push(SubtitleSegment { start_ms: 1_000, end_ms: 2_000, text: "for a PhD.".into() }, Vec::new());
+        group.absorb(SubtitleSegment { start_ms: 1_000, end_ms: 2_000, text: "for a PhD.".into() }, Vec::new(), None, 1_000, 2_000);
         assert!(group.ready(now, TranslationPace::Fast));
     }
 
@@ -1084,7 +1272,7 @@ mod tests {
     fn complete_pace_keeps_an_unfinished_group_across_a_window_until_four_seconds() {
         let now = Instant::now();
         let mut group = PendingGroup::new("local-1".into(), now);
-        group.push(SubtitleSegment { start_ms: 0, end_ms: 1_000, text: "And many of".into() }, Vec::new());
+        group.absorb(SubtitleSegment { start_ms: 0, end_ms: 1_000, text: "And many of".into() }, Vec::new(), None, 0, 1_000);
         assert!(group.flush_on_window(TranslationPace::Fast));
         assert!(!group.flush_on_window(TranslationPace::Complete));
         assert!(!group.ready(now + Duration::from_secs(3), TranslationPace::Complete));
