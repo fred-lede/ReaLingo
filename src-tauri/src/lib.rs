@@ -4,6 +4,7 @@ pub mod decode;
 mod history;
 #[cfg(any(target_os = "macos", windows))]
 mod local;
+mod paniclog;
 mod player;
 mod recording;
 pub mod realtime;
@@ -379,6 +380,39 @@ fn local_paths(source: &Source, mode: ExecutionMode) -> bool {
     }
 }
 
+/// A mutex whose holder panicked is poisoned, and `unwrap` on it aborts the whole app. For the
+/// state a session *replaces or tears down* that is the worst possible answer: one bad stretch
+/// of audio would leave an app that cannot start or stop a session until it is quit. The value
+/// behind such a lock is either about to be overwritten or about to be released, so take it.
+/// Reads of live state keep `unwrap`/`map_err` - a poisoned value read as if it were sound is a
+/// different bug, and `session_health` already reports it instead of hiding it.
+fn held<T>(cell: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    cell.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+mod state_lock_tests {
+    use super::held;
+    use std::sync::Mutex;
+
+    /// The crash shape this exists for: a thread panics holding the lock, the lock is poisoned,
+    /// and the next command must still be able to clean up.
+    #[test]
+    fn a_lock_left_by_a_panicking_thread_can_still_be_replaced() {
+        let cell = Mutex::new("first session".to_string());
+        let panicked = std::panic::catch_unwind(|| {
+            let mut guard = cell.lock().unwrap();
+            guard.push_str(" and then the thread died");
+            panic!("the session thread is gone");
+        });
+        assert!(panicked.is_err(), "the test needs a real panic to poison the lock");
+        assert!(cell.is_poisoned(), "and the lock really is poisoned");
+        assert_eq!(*held(&cell), "first session and then the thread died");
+        *held(&cell) = "next session".to_string();
+        assert_eq!(*cell.lock().unwrap_or_else(|e| e.into_inner()), "next session");
+    }
+}
+
 #[tauri::command]
 async fn start_stream(
     app: AppHandle,
@@ -388,14 +422,14 @@ async fn start_stream(
     target_language_name: String,
 ) -> Result<(), String> {
     halt(&state);
-    *state.health.lock().unwrap() = SessionHealth::default();
+    *held(&state.health) = SessionHealth::default();
     // A new session, a new set of labelled windows: ids from the previous one must not
     // still resolve, or a stale click would name the wrong stretch of audio.
-    *state.speaker_segments.lock().unwrap() = speakers::segments::SegmentTable::default();
+    *held(&state.speaker_segments) = speakers::segments::SegmentTable::default();
     // The names and the cloud labels belong to the session that made them: left over, a new
     // session's lines would be relabelled by the last one.
-    state.speaker_names.lock().unwrap().clear();
-    state.cloud_labels.lock().unwrap().clear();
+    held(&state.speaker_names).clear();
+    held(&state.cloud_labels).clear();
     // Same for the side timeline: a line from the last session must not decide which side a
     // window of this one is attributed to.
     *audio::side_timeline(&state.sides) = audio::mix::Sides::default();
@@ -488,7 +522,7 @@ async fn start_stream(
                 })
                 .map_err(|e| e.to_string())?;
             if let Some(capture) = capture {
-                *state.capture.lock().unwrap() = Some((stop.clone(), capture));
+                *held(&state.capture) = Some((stop.clone(), capture));
             }
             if let Some(file) = recording_name {
                 let _ = app.emit("audio://recording", serde_json::json!({ "status": "recording", "file": file }));
@@ -527,7 +561,7 @@ async fn start_stream(
                 })
                 .map_err(|e| e.to_string())?;
             if let Some(capture) = capture {
-                *state.capture.lock().unwrap() = Some((stop.clone(), capture));
+                *held(&state.capture) = Some((stop.clone(), capture));
             }
             if let Some(file) = recording_name {
                 let _ = app.emit("audio://recording", serde_json::json!({ "status": "recording", "file": file }));
@@ -558,7 +592,7 @@ async fn start_stream(
         }
     }
 
-    *state.running.lock().unwrap() = Some(stop.clone());
+    *held(&state.running) = Some(stop.clone());
     #[cfg(any(target_os = "macos", windows))]
     if settings.mode == ExecutionMode::Local {
         let models = state.local_models.clone();
@@ -628,7 +662,7 @@ async fn start_stream(
                 onward_rx
             }
         };
-        *state.task.lock().unwrap() = Some(tauri::async_runtime::spawn(async move {
+        *held(&state.task) = Some(tauri::async_runtime::spawn(async move {
             realtime::run(app, settings, audio, stop, player).await;
             finish_session(&app2, &stop2);
         }));
@@ -648,9 +682,9 @@ async fn stop_stream(app: AppHandle, state: State<'_, AppState>) -> Result<(), S
     request_stop(&state);
     // Cancellation before readiness needs no server drain and no final transcript.
     // Abort the socket task as well as signalling it, then make the result queryable.
-    let status = state.health.lock().unwrap().status.clone();
+    let status = held(&state.health).status.clone();
     if status == "connecting" {
-        if let Some(task) = state.task.lock().unwrap().take() { task.abort(); }
+        if let Some(task) = held(&state.task).take() { task.abort(); }
         realtime::note(&app, "status", "closed");
     } else if status == "connected" {
         realtime::note(&app, "status", "stopping");
@@ -659,7 +693,7 @@ async fn stop_stream(app: AppHandle, state: State<'_, AppState>) -> Result<(), S
 }
 
 fn request_stop(state: &State<AppState>) {
-    if let Some(stop) = state.running.lock().unwrap().as_ref() {
+    if let Some(stop) = held(&state.running).as_ref() {
         stop.store(true, Ordering::Relaxed);
         join_capture(state, &stop);
     }
@@ -670,7 +704,7 @@ fn request_stop(state: &State<AppState>) {
 
 fn join_capture(state: &AppState, stop: &Arc<AtomicBool>) {
     let capture = {
-        let mut capture = state.capture.lock().unwrap();
+        let mut capture = held(&state.capture);
         if capture.as_ref().is_some_and(|(current, _)| Arc::ptr_eq(current, stop)) {
             capture.take()
         } else { None }
@@ -681,7 +715,7 @@ fn join_capture(state: &AppState, stop: &Arc<AtomicBool>) {
 pub(crate) fn request_exit(app: &AppHandle) {
     let state = app.state::<AppState>();
     state.exiting.store(true, Ordering::SeqCst);
-    let stop = state.running.lock().unwrap().clone();
+    let stop = held(&state.running).clone();
     if let Some(stop) = stop {
         stop.store(true, Ordering::Relaxed);
         join_capture(&state, &stop);
@@ -698,7 +732,7 @@ fn finish_session(app: &AppHandle, stop: &Arc<AtomicBool>) {
     stop.store(true, Ordering::Relaxed);
     join_capture(&state, stop);
     {
-        let mut running = state.running.lock().unwrap();
+        let mut running = held(&state.running);
         if running.as_ref().is_some_and(|current| Arc::ptr_eq(current, stop)) {
             running.take();
         }
@@ -710,12 +744,12 @@ fn finish_session(app: &AppHandle, stop: &Arc<AtomicBool>) {
 }
 
 fn finish_shutdown(app: &AppHandle, state: &AppState) {
-    if let Some((stop, handle)) = state.capture.lock().unwrap().take() {
+    if let Some((stop, handle)) = held(&state.capture).take() {
         stop.store(true, Ordering::Relaxed);
         let _ = handle.join();
     }
     #[cfg(any(target_os = "macos", windows))]
-    state.local_models.lock().unwrap().clear();
+    held(&state.local_models).clear();
     app.exit(0);
 }
 
@@ -728,8 +762,8 @@ fn configure_metal_backend() {
 
 fn halt(state: &State<AppState>) {
     request_stop(state);
-    state.running.lock().unwrap().take();
-    if let Some(task) = state.task.lock().unwrap().take() { task.abort(); }
+    held(&state.running).take();
+    if let Some(task) = held(&state.task).take() { task.abort(); }
 }
 
 /* ---------- speaker diarization commands ---------- */
@@ -814,6 +848,12 @@ pub fn run() {
             }
             // tauri.android.conf.json declares only main. Closing an extra mobile window
             // here is too late: the platform has already created its Activity/WebView.
+            // A released app has no console - on Windows a GUI process has none at all - so a
+            // panic in a session thread currently leaves nothing behind but a vanished window.
+            // Keep the one line that names the bug where the user can hand it over.
+            if let Ok(dir) = app.path().app_data_dir() {
+                paniclog::install(dir);
+            }
             tray::init(app.handle())?;
             Ok(())
         })
