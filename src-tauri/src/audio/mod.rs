@@ -166,6 +166,27 @@ fn find(id: &str) -> Result<(cpal::Device, cpal::SupportedStreamConfig)> {
     Ok((device, config))
 }
 
+/// Which capture a device id stands for. The prefix is the only mark an id carries, and it is
+/// written by [`describe`] in this module, so this is the matching read of it.
+pub fn side_of_id(id: &str) -> Option<mix::Side> {
+    let (kind, _) = id.split_once(SEP)?;
+    match kind {
+        _ if kind == MIC => Some(mix::Side::Near),
+        _ if kind == SYS => Some(mix::Side::Far),
+        _ => None,
+    }
+}
+
+/// Whether the two chosen endpoints are genuinely two devices. One USB conference speakerphone
+/// is a single Core Audio device heard in both directions, so its `mic|` and `sys|` ids differ
+/// only by the prefix - and recognising it twice would write the same sentence twice.
+pub fn endpoints_differ(mic_id: &str, sys_id: &str) -> bool {
+    fn endpoint(id: &str) -> &str {
+        id.split_once(SEP).map_or(id, |(_, rest)| rest)
+    }
+    !mic_id.is_empty() && !sys_id.is_empty() && endpoint(mic_id) != endpoint(sys_id)
+}
+
 /// Starts capture on its own thread (cpal streams are `!Send` on Windows) and returns once
 /// the stream is actually running, so the caller learns about device errors immediately.
 pub fn start(
@@ -331,6 +352,25 @@ pub enum PathEvent {
     SysEnded,
 }
 
+/// One path's audio, marked with the path it came from, as it reaches the recogniser.
+///
+/// `side: None` means the session cannot say: an audio file has one track, and a cloud session
+/// is fed the mix. With two capture paths running, each frame is the balanced audio of exactly
+/// one of them, which is what lets a line be attributed without comparing energies afterwards.
+pub struct PathFrame {
+    pub side: Option<mix::Side>,
+    pub samples: Vec<i16>,
+}
+
+/// Where the capture layer's audio goes. A meeting can be recognised as one mixed stream (the
+/// cloud protocol, and every session that predates per-path recognition) or as the two paths
+/// separately; the meter and the stereo file see the mix either way.
+#[derive(Default)]
+pub struct Sinks {
+    pub mixed: Option<Sender<Vec<i16>>>,
+    pub paths: Option<Sender<PathFrame>>,
+}
+
 /// Pair the two paths into the chunks the model hears and keep both sides on the session's
 /// side timeline, in order.
 ///
@@ -405,7 +445,7 @@ pub(crate) async fn pump_paths(
     mixer: &mut mix::Mixer,
     sides: &Arc<std::sync::Mutex<mix::Sides>>,
     level: &InputLevel,
-    tx: &Sender<Vec<i16>>,
+    sinks: &Sinks,
     dropped: &Arc<AtomicU64>,
     on_chunk: &mut dyn FnMut(&mix::MixedChunk),
 ) {
@@ -448,15 +488,35 @@ pub(crate) async fn pump_paths(
             on_chunk(&chunk);
             level.store_peak(mix::peak(&chunk.mixed));
             level.store_rms(mix::rms(&chunk.mixed));
-            // Awaited, never `blocking_send`: this loop already runs inside the runtime, and
-            // tokio kills a thread that tries to borrow it again - which is how a meeting
-            // session took the whole app down.
-            if tx.send(chunk.mixed).await.is_err() {
-                dropped.fetch_add(1, Ordering::Relaxed);
-            }
+            send_pair(chunk, sinks, dropped).await;
         }
         if ended {
             eprintln!("[audio] one of the two audio sources ended; continuing with the other");
+        }
+    }
+}
+
+/// Hand one paired chunk to whichever sink the session asked for.
+///
+/// Awaited, never `blocking_send`: the pairing loop already runs inside the runtime, and tokio
+/// kills a thread that tries to borrow it again - which is how a meeting session took the whole
+/// app down. The two paths are sent in their own rhythm and never summed, so the microphone's
+/// words survive a loud far end; the mix is what still feeds a cloud session.
+async fn send_pair(chunk: mix::MixedChunk, sinks: &Sinks, dropped: &Arc<AtomicU64>) {
+    if let Some(tx) = &sinks.mixed {
+        if tx.send(chunk.mixed).await.is_err() {
+            dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    if let Some(paths) = &sinks.paths {
+        let (near, far) = (chunk.mic_balanced, chunk.sys_balanced);
+        for frame in [
+            PathFrame { side: Some(mix::Side::Near), samples: near },
+            PathFrame { side: Some(mix::Side::Far), samples: far },
+        ] {
+            if paths.send(frame).await.is_err() {
+                dropped.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -476,7 +536,7 @@ pub fn start_mix(
     mic_id: &str,
     sys_id: &str,
     rate: u32,
-    tx: Sender<Vec<i16>>,
+    sinks: Sinks,
     level: InputLevel,
     mic_level: InputLevel,
     sys_level: InputLevel,
@@ -548,7 +608,7 @@ pub fn start_mix(
                 &mut mixer,
                 &sides,
                 &level,
-                &tx,
+                &sinks,
                 &dropped,
                 &mut |chunk| {
                     if let Some((tap, _)) = file.as_mut() {
@@ -704,6 +764,20 @@ pub fn read_sides(level: &InputLevel, mic: &InputLevel, speaker: &InputLevel) ->
 mod tests {
     use super::*;
 
+    /// Recognition per path needs to know which path a chunk came from, and the only mark the
+    /// id carries is the prefix the picker minted. A USB conference speakerphone is one device
+    /// heard in both directions, so the bare endpoint id - not the prefixed string - is what
+    /// says whether the two paths are really two devices.
+    #[test]
+    fn each_capture_path_says_which_side_it_is() {
+        assert_eq!(side_of_id("mic|A"), Some(mix::Side::Near));
+        assert_eq!(side_of_id("sys|B"), Some(mix::Side::Far));
+        assert_eq!(side_of_id("A"), None, "a bare id says nothing");
+        assert!(!endpoints_differ("mic|A", "sys|A"), "one device, both directions");
+        assert!(endpoints_differ("mic|A", "sys|B"));
+        assert!(!endpoints_differ("", ""), "nothing chosen is not two sources");
+    }
+
     /// The mixer loop waits on both queues, so it runs inside the runtime and has to hand the
     /// model its chunks the same way. A blocking hand-off there stops the thread where it
     /// stands - and it is holding the side timeline at that moment, which is the thing the
@@ -718,6 +792,7 @@ mod tests {
             let (mic_tx, mut mic_rx) = tokio::sync::mpsc::channel::<Vec<i16>>(8);
             let (sys_tx, mut sys_rx) = tokio::sync::mpsc::channel::<Vec<i16>>(8);
             let (tx, mut model_rx) = tokio::sync::mpsc::channel::<Vec<i16>>(64);
+            let sinks = Sinks { mixed: Some(tx), paths: None };
             let sides = Arc::new(std::sync::Mutex::new(mix::Sides::new(10)));
             let rate = 16_000u32;
             let spoken = vec![1_000i16; (rate / 10) as usize];
@@ -737,7 +812,7 @@ mod tests {
                 &mut mixer,
                 &sides,
                 &InputLevel::new(),
-                &tx,
+                &sinks,
                 &Arc::new(AtomicU64::new(0)),
                 &mut |_| pairs += 1,
             )
@@ -746,7 +821,7 @@ mod tests {
             drop(sys_rx);
             fed.await.unwrap();
             assert!(pairs > 0, "the two paths never reached the model");
-            drop(tx); // the reader below stops only once every sender is gone
+            drop(sinks); // the reader below stops only once every sender is gone
             let mut heard = 0;
             while model_rx.recv().await.is_some() {
                 heard += 1;
@@ -769,7 +844,8 @@ mod tests {
         runtime.block_on(async move {
             let (mic_tx, mut mic_rx) = tokio::sync::mpsc::channel::<Vec<i16>>(8);
             let (sys_tx, mut sys_rx) = tokio::sync::mpsc::channel::<Vec<i16>>(8);
-            let (tx, mut model_rx) = tokio::sync::mpsc::channel::<Vec<i16>>(64);
+            let (tx, mut model_rx) = tokio::sync::mpsc::channel::<PathFrame>(64);
+            let sinks = Sinks { mixed: None, paths: Some(tx) };
             let sides = Arc::new(std::sync::Mutex::new(mix::Sides::new(10)));
             let rate = 16_000u32;
             let spoken = vec![1_000i16; (rate / 10) as usize];
@@ -790,7 +866,7 @@ mod tests {
                 &mut mixer,
                 &sides,
                 &InputLevel::new(),
-                &tx,
+                &sinks,
                 &Arc::new(AtomicU64::new(0)),
                 &mut |_| pairs += 1,
             )
@@ -799,12 +875,18 @@ mod tests {
             // Two real pairs while both were live, then the far end on its own: what must not
             // happen is the queue behind the unplugged microphone going silent.
             assert!(pairs >= 4, "the far end stopped after the microphone left: {pairs} chunks");
-            drop(tx);
-            let mut heard = 0;
-            while model_rx.recv().await.is_some() {
-                heard += 1;
+            drop(sinks);
+            let (mut far_voice, mut near_silence) = (0, 0);
+            while let Some(frame) = model_rx.recv().await {
+                let loud = frame.samples.iter().any(|sample| *sample != 0);
+                match (frame.side, loud) {
+                    (Some(mix::Side::Far), true) => far_voice += 1,
+                    (Some(mix::Side::Near), false) => near_silence += 1,
+                    _ => {}
+                }
             }
-            assert_eq!(heard, pairs);
+            assert!(far_voice >= 4, "the far end lost its words when the microphone left: {far_voice} frames");
+            assert!(near_silence > 0, "the closed path should stay in the rhythm as silence, not vanish from it");
             assert_eq!(sides.lock().unwrap().side_of(300, 400), Some(mix::Side::Far), "the surviving path still owns its windows");
         });
     }

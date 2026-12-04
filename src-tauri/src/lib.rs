@@ -479,7 +479,8 @@ async fn start_stream(
             let recording_name = recording_path.as_ref().and_then(|path| path.file_name())
                 .map(|name| name.to_string_lossy().into_owned());
             let app_recording = app.clone();
-            let capture = audio::start_mix(&mic_id, &sys_id, settings.sample_rate(), tx, state.level.clone(), state.level_mic.clone(), state.level_sys.clone(), dropped.clone(), stop.clone(), settings.speak, state.sides.clone(), recording_path,
+            // Until recognition runs per path, a meeting still hands the model one mixed stream.
+            let capture = audio::start_mix(&mic_id, &sys_id, settings.sample_rate(), audio::Sinks { mixed: Some(tx), paths: None }, state.level.clone(), state.level_mic.clone(), state.level_sys.clone(), dropped.clone(), stop.clone(), settings.speak, state.sides.clone(), recording_path,
                 move |result| {
                     let event = match result {
                         Ok(path) => serde_json::json!({ "status": "saved", "file": path.file_name().unwrap_or_default().to_string_lossy() }),
