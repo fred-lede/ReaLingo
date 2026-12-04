@@ -41,6 +41,11 @@ reopen the app and grant it again — the ad-hoc signature differs per version, 
 
 - **Three audio sources**: microphone / system audio / a local audio file
   (Windows, macOS 14.4+, Ubuntu and Android 10+ can capture system audio directly)
+- **Microphone and system audio together** (desktop): in a call, what you say and what the far end says land
+  in one transcript. Each path remembers its own device, so the pair from the last session comes back, and the
+  two levels balance themselves. The recording saved in that mode is stereo (left = system audio, right =
+  microphone), and every line is marked This side / Remote — or by name once a speaker is recognised. A USB
+  speakerphone can serve both paths, with the caveat that the microphone then hears the far end too
 - **Six APIs to choose from**: Alibaba Cloud Model Studio Qwen3.8 (60 languages, default), Qwen3.5
   (60), OpenAI `gpt-realtime-translate` (13 output languages), Google Gemini Live Translate
   (76), Volcengine Doubao Simultaneous Interpretation 2.0 (20; one side of every pair must be
@@ -58,8 +63,9 @@ reopen the app and grant it again — the ad-hoc signature differs per version, 
   Doubao speaks 8 target languages, cloning the speaker's own voice by default, with 2 preset
   voices on offer when the target is Chinese or English.
   When capturing system audio, Windows, macOS and Android leave ReaLingo's own speech out
-  of the capture so it is not recorded and translated again (see Platform support); with a microphone,
-  speech from your speakers will be picked up, so use headphones
+  of the capture so it is not recorded and translated again (see Platform support); Windows takes system
+  audio from the default output only, so Read aloud playing on another output comes back as input and the
+  app says so; with a microphone, speech from your speakers will be picked up, so use headphones
 - **Desktop subtitle overlay**: always on top, bilingual / translation only / source only,
   with adjustable background opacity, font size, colours, outline and alignment. A long
   sentence either grows the window taller (bottom edge pinned) or stays on one line that
