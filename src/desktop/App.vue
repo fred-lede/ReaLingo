@@ -4,6 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { emitTo, listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 
 import Card from "./components/Card.vue";
@@ -18,6 +19,7 @@ import Speakers from "./components/Speakers.vue";
 import SpeakerPicker from "./components/SpeakerPicker.vue";
 import { closeCrop, cropRequest, requestCrop, setSessionRecording } from "../core/speakers";
 import { speakerLabel } from "../core/speaker-picker";
+import { AUDIO_EXT, audioFromDrop } from "../core/options";
 import SpeakerPopover from "./components/SpeakerPopover.vue";
 import { locale, t } from "../core/i18n";
 import { convertTarget, convertTranscript, type TranscriptStyle } from "../core/convert";
@@ -85,8 +87,6 @@ const isDark = computed(() => resolvedTheme.value === "dark");
 function cycleTheme() {
   settings.theme = isDark.value ? "light" : "dark";
 }
-
-const AUDIO_EXT = ["mp3", "wav", "m4a", "mp4", "aac", "flac", "ogg", "oga"];
 
 // Where loopback is unavailable (Linux), the "system audio" tab still lists ordinary inputs:
 // the user routes our recording stream to a monitor source outside the app.
@@ -185,6 +185,33 @@ async function chooseFile() {
     filters: [{ name: "Audio", extensions: AUDIO_EXT }],
   });
   if (typeof picked === "string") filePath.value = picked;
+}
+
+// A file dragged onto the window takes the place the picker would have written. Tauri owns
+// drag events in the webview, so they arrive through its listener, not the DOM's.
+const dropping = ref(false);
+const dropMsg = ref("");
+
+function fileDropped(paths: string[]) {
+  dropping.value = false;
+  const path = audioFromDrop(paths);
+  if (!path) {
+    note(t("dropNotAudio"));
+    return;
+  }
+  if (isRunning()) {
+    note(t("dropWhileRunning"));
+    return;
+  }
+  dropMsg.value = "";
+  sourceKind.value = "file";
+  filePath.value = path;
+}
+
+/** A refusal has to be seen where the drop happened, then get out of the way. */
+function note(message: string) {
+  dropMsg.value = message;
+  window.setTimeout(() => (dropMsg.value = ""), 4000);
 }
 
 void listen<{ status: string; file?: string; message?: string }>("audio://recording", ({ payload }) => {
@@ -482,9 +509,18 @@ const exportAs = (kind: "txt" | "srt") => saveAs(kind, sessionLines.value, trans
 /* ---------- lifecycle ---------- */
 let levelTimer: number | undefined;
 
+let unlistenDrop: (() => void) | null = null;
+
 onMounted(async () => {
   // Fire and forget: the window must not wait on GitHub to finish painting.
   void checkUpdateAtStartup();
+  // The webview hands its drag events to Tauri, so a file dropped on the window arrives here.
+  void getCurrentWebview()
+    .onDragDropEvent(({ payload }) => {
+      if (payload.type === "drop") fileDropped(payload.paths);
+      else dropping.value = payload.type === "enter" || payload.type === "over";
+    })
+    .then((unlisten) => (unlistenDrop = unlisten));
   await initSettings();
   await refreshDevices();
   // Probe the local models as soon as settings are read, so the backends
@@ -505,7 +541,10 @@ onMounted(async () => {
   }, 60);
 });
 
-onUnmounted(() => window.clearInterval(levelTimer));
+onUnmounted(() => {
+  window.clearInterval(levelTimer);
+  unlistenDrop?.();
+});
 
 watch([lines, current], async () => {
   await nextTick();
@@ -516,7 +555,12 @@ watch([lines, current], async () => {
 <template>
   <div class="ambient"><i /></div>
 
-  <div class="shell">
+  <!-- A drag is a modal gesture: the message belongs to the whole window, not the card under
+       the pointer, because the file can be let go anywhere. -->
+  <p v-if="dropping" class="dropnote">{{ t("dropHere") }}</p>
+  <p v-else-if="dropMsg" class="dropnote bad">{{ dropMsg }}</p>
+
+  <div class="shell" :class="{ dropping }">
     <header class="titlebar" data-tauri-drag-region>
       <!-- Opens About rather than jumping straight to the browser: this sits inside the
            drag region, and a mis-aimed window drag should not launch a browser tab. The
@@ -1065,6 +1109,23 @@ watch([lines, current], async () => {
 
 .drop { height: 64px; border-style: dashed; border-width: 1.5px; font-weight: 500; }
 .fname { font-weight: 600; word-break: break-all; }
+
+/* While a file is in the air the whole window is the target, so it says so. */
+.shell.dropping { outline: 1.5px dashed var(--accent); outline-offset: -8px; }
+.dropnote {
+  position: fixed;
+  left: 50%;
+  bottom: 26px;
+  transform: translateX(-50%);
+  z-index: 30;
+  padding: 8px 14px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 13px;
+  font-weight: 500;
+}
+.dropnote.bad { background: var(--danger); }
 
 .upd {
   height: 24px;

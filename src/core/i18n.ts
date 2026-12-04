@@ -20,6 +20,9 @@ const zh = {
   loopbackMacOld: "系统声音需要 macOS 14.4 或更新版本",
   pickFile: "选择音频文件",
   fileFormats: "支持 mp3 / wav / m4a / flac / ogg",
+  dropHere: "松开鼠标即可使用这个文件",
+  dropNotAudio: "拖进来的不是支持的音频格式",
+  dropWhileRunning: "正在运行，先停止再换文件",
   level: "输入电平",
 
   langTitle: "语言",
@@ -477,6 +480,9 @@ const en: typeof zh = {
   loopbackMacOld: "System audio needs macOS 14.4 or newer",
   pickFile: "Choose an audio file",
   fileFormats: "mp3 / wav / m4a / flac / ogg",
+  dropHere: "Release to use this file",
+  dropNotAudio: "That is not a supported audio format",
+  dropWhileRunning: "Running — stop before dropping another file",
   level: "Input level",
 
   langTitle: "Languages",
@@ -934,6 +940,9 @@ const zhTW: typeof zh = {
   loopbackMacOld: "系統聲音需要 macOS 14.4 或更新版本",
   pickFile: "選擇音訊檔案",
   fileFormats: "支援 mp3 / wav / m4a / flac / ogg",
+  dropHere: "鬆開滑鼠即可使用這個檔案",
+  dropNotAudio: "拖進來的不是支援的音訊格式",
+  dropWhileRunning: "正在執行，先停止再換檔案",
   level: "輸入音量",
 
   langTitle: "語言",

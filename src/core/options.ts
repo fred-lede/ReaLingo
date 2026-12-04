@@ -8,6 +8,18 @@ export interface SearchOption {
   disabled?: boolean;
 }
 
+/** Formats the app can read as audio — the file dialog's filter and a dropped file's test. */
+export const AUDIO_EXT = ["mp3", "wav", "m4a", "mp4", "aac", "flac", "ogg", "oga"];
+
+/**
+ * A drag onto the window carries whatever the folder held, so pick the first file the decoder
+ * would accept. A directory has no extension to match and falls through, which is what makes
+ * dropping a folder a polite no-op rather than a broken session.
+ */
+export function audioFromDrop(paths: string[]): string {
+  return paths.find((path) => AUDIO_EXT.includes(path.slice(path.lastIndexOf(".") + 1).toLowerCase())) ?? "";
+}
+
 /** Keep the original items and order so selection metadata survives filtering. */
 export function filterOptions<T extends SearchOption>(options: T[], query: string): T[] {
   const needle = query.trim().toLowerCase();

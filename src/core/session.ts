@@ -9,7 +9,7 @@ import { current, detectedLang, errorMsg, fileProgress, isRunning, lines, rawLog
 
 /** Which audio the session reads. */
 export type SourceKind = "mic" | "system" | "file";
-export const AUDIO_EXT = ["mp3", "wav", "m4a", "mp4", "aac", "flac", "ogg", "oga"];
+export { AUDIO_EXT } from "./options";
 
 /**
  * Everything a session needs that is not a window: picking a device or a file, keeping the
