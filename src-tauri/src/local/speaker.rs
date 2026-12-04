@@ -44,11 +44,17 @@ pub struct SpeakerEngine {
 impl SpeakerEngine {
     /// Create the engine from the model directory.
     ///
-    /// The directory must contain `3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx`
-    /// (or the int8 variant). The extractor reports the embedding dimension,
-    /// which is what `SpeakerEmbeddingManager` expects for any later search.
+    /// The directory must contain the 3D-Speaker embedding model under any of the names in
+    /// `crate::speakers::MODEL_NAMES` (or the int8 variant). The extractor reports the embedding
+    /// dimension, which is what `SpeakerEmbeddingManager` expects for any later search.
     pub fn load(model_dir: &Path, threshold: f64) -> Result<Self, String> {
-        let model = model_dir.join("3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx");
+        let model = crate::speakers::model_file(model_dir).ok_or_else(|| {
+            format!(
+                "no speaker embedding model in {} — expected one of {}",
+                model_dir.display(),
+                crate::speakers::MODEL_NAMES.join(", ")
+            )
+        })?;
         let config = SpeakerEmbeddingExtractorConfig {
             model: Some(model.to_string_lossy().into_owned()),
             num_threads: 1,
@@ -152,7 +158,13 @@ pub fn offline_diarize(
     model_dir: &Path,
     samples: &[f32],
 ) -> Result<Vec<OfflineSpeakerSegment>, String> {
-    let model = model_dir.join("3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx");
+    let model = crate::speakers::model_file(model_dir).ok_or_else(|| {
+        format!(
+            "no speaker embedding model in {} — expected one of {}",
+            model_dir.display(),
+            crate::speakers::MODEL_NAMES.join(", ")
+        )
+    })?;
     let segmentation = model_dir.join("pyannote-segmentation-3-0.onnx");
     let config = OfflineSpeakerDiarizationConfig {
         segmentation: OfflineSpeakerSegmentationModelConfig {

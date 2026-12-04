@@ -471,19 +471,43 @@ pub fn stop_snippet(state: State<'_, AppState>) -> Result<(), String> {
 /// next sample — there is no copy to go stale.
 #[cfg(any(target_os = "macos", windows))]
 pub(crate) fn model_dir(app: &AppHandle, settings: &crate::config::Settings) -> Result<std::path::PathBuf, String> {
-    const MODEL_FILE: &str = "3dspeaker_speech_eres2net_base_sv_zh-cn_16k.onnx";
     let saved = settings.speaker_model_path.as_str();
     if !saved.trim().is_empty() {
         let dir = Path::new(&saved).to_path_buf();
-        return if dir.join(MODEL_FILE).exists() {
-            Ok(dir)
+        if crate::speakers::model_file(&dir).is_some() {
+            return Ok(dir);
+        }
+        // Name the spellings that work and show what the folder does hold: a half-renamed download
+        // or a picked-but-wrong folder should be obvious from the message.
+        let mut seen: Vec<String> = std::fs::read_dir(&dir)
+            .map(|entries| {
+                entries
+                    .filter_map(|entry| entry.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+                    .filter(|name| name.ends_with(".onnx"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        seen.sort();
+        let inside = if seen.is_empty() {
+            String::new()
         } else {
-            Err(format!("{} 裡缺少 {MODEL_FILE}", dir.display()))
+            format!("；資料夾內有 {}", seen.join("、"))
         };
+        return Err(format!(
+            "{} 裡缺少聲紋模型（{}）{inside}",
+            dir.display(),
+            crate::speakers::MODEL_NAMES.join(" 或 ")
+        ));
     }
-    app.path()
+    let bundled = app
+        .path()
         .resolve("resources/speaker", tauri::path::BaseDirectory::Resource)
-        .map_err(|e| format!("找不到內建的聲紋模型：{e}"))
+        .map_err(|_| "還沒有聲紋模型：請在設定裡選一個含聲紋模型的目錄".to_string())?;
+    if crate::speakers::model_file(&bundled).is_some() {
+        Ok(bundled)
+    } else {
+        Err("還沒有聲紋模型：請在設定裡選一個含聲紋模型的目錄".to_string())
+    }
 }
 
 /// Names are compared by hand, so two ids in the same nanosecond would be a real collision.

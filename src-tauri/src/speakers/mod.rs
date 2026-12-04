@@ -18,6 +18,21 @@ use tauri::Manager;
 /// roster stores vectors, so it needs the number even where the model does not.
 pub const DIM: usize = 512;
 
+/// Every spelling of the embedding model's file name that circulates. The 3D-Speaker download
+/// keeps `..._3dspeaker_16k.onnx`, the sherpa-onnx recipe renames it to `..._16k.onnx`, and both
+/// tutorials get followed — so the app tries all of them rather than making users rename files.
+pub const MODEL_NAMES: &[&str] = &[
+    "3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx",
+    "3dspeaker_speech_eres2net_base_sv_zh-cn_16k.onnx",
+    "3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.int8.onnx",
+    "3dspeaker_speech_eres2net_base_sv_zh-cn_16k.int8.onnx",
+];
+
+/// The embedding model inside `dir`, whichever known name it happens to use.
+pub fn model_file(dir: &std::path::Path) -> Option<PathBuf> {
+    MODEL_NAMES.iter().map(|name| dir.join(name)).find(|path| path.exists())
+}
+
 /// Cosine similarity, the same arithmetic the live diarizer uses — one
 /// implementation so a threshold means the same thing in both places.
 pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
@@ -98,6 +113,35 @@ pub fn crop_ms(samples: &[i16], rate: u32, start_ms: u64, end_ms: u64) -> Vec<i1
 mod tests {
     use super::*;
     use super::roster::Roster;
+
+    #[test]
+    fn the_embedding_model_is_found_whichever_name_the_download_used() {
+        // The 3dspeaker download and the sherpa-onnx recipe spell the same model differently, and
+        // both circulate. A user should not have to rename a download to get the feature working.
+        let dir = std::env::temp_dir().join(format!("realingo-spkmodel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let clear = |dir: &std::path::Path| {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let _ = std::fs::remove_file(entry.unwrap().path());
+            }
+        };
+        for name in [
+            "3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx",
+            "3dspeaker_speech_eres2net_base_sv_zh-cn_16k.onnx",
+            "3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.int8.onnx",
+        ] {
+            clear(&dir);
+            std::fs::write(dir.join(name), b"x").unwrap();
+            let found = model_file(&dir).and_then(|p| p.file_name().map(|n| n.to_owned()));
+            assert_eq!(found.as_deref(), Some(std::ffi::OsStr::new(name)), "{name}");
+        }
+        // The segmentation model is not the embedding model: a folder with only that is not a hit.
+        clear(&dir);
+        std::fs::write(dir.join("pyannote-segmentation-3-0.onnx"), b"x").unwrap();
+        assert!(model_file(&dir).is_none(), "a folder without the embedding model is not a match");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn the_two_pcm_scales_stay_inside_their_types() {
