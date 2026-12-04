@@ -1,7 +1,7 @@
 import { reactive, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { load, type Store } from "@tauri-apps/plugin-store";
-import { MODEL_QWEN3_8, PRESETS, PROTOCOLS, type Vendor, type VoiceList } from "./languages";
+import { MODEL_QWEN3_8, PRESETS, PROTOCOLS, currentModel, type Vendor, type VoiceList } from "./languages";
 import { migrateGlossary, type GlossaryEntry } from "./glossary";
 import type { TranscriptStyle } from "./convert";
 
@@ -250,6 +250,13 @@ export async function initSettings(persist = true) {
     // voice's own two-second windows — the same person came out as many speakers. A saved copy
     // of that default is not a choice, so it moves to the value the measurement supports.
     if (saved.speakerThreshold === 0.8) settings.speakerThreshold = 0.45;
+    // A preset that has since moved on carries its saved config with it. The mapping lives in
+    // languages.ts, beside the presets, so nothing here has to know a protocol.
+    settings.model = currentModel(settings.protocol, settings.model);
+    for (const protocol of Object.keys(settings.savedModels) as Protocol[]) {
+      const savedModel = settings.savedModels[protocol];
+      if (savedModel) settings.savedModels[protocol] = currentModel(protocol, savedModel);
+    }
     // The desktop's old UI-language toggle lived in localStorage; a user who ever pressed it
     // keeps that explicit choice rather than falling back to "follow system".
     const legacy = localStorage.getItem("locale");

@@ -43,8 +43,8 @@ reopen the app and grant it again — the ad-hoc signature differs per version, 
   (Windows, macOS 14.4+, Ubuntu and Android 10+ can capture system audio directly)
 - **Six APIs to choose from**: Alibaba Cloud Model Studio Qwen3.8 (60 languages, default), Qwen3.5
   (60), OpenAI `gpt-realtime-translate` (13 output languages), Google Gemini Live Translate
-  (54), Volcengine Doubao Simultaneous Interpretation 2.0 (20; one side of every pair must be
-  Chinese or English) and Baidu Realtime Speech Translation (40, translating both ways; needs an
+  (76), Volcengine Doubao Simultaneous Interpretation 2.0 (20; one side of every pair must be
+  Chinese or English) and Baidu Realtime Speech Translation (45, translating both ways; needs an
   application-level AppID + API key). Model and endpoint are both editable, so any service
   speaking the same API (a proxy, a private deployment) works too; each vendor's API key is
   stored separately
@@ -105,9 +105,9 @@ The `.debug` test package and official package are separate apps; settings/histo
 | Qwen3.8 (Model Studio) | `qwen3.8-livetranslate-flash-realtime` | 60, source detected | 29 target languages, 47 voices | — | `wss://dashscope.aliyuncs.com/api-ws/v1/realtime` (Beijing)<br>`wss://dashscope-intl.aliyuncs.com/api-ws/v1/realtime` (Singapore) | `Authorization: Bearer` |
 | Qwen3.5 (Model Studio) | `qwen3.5-livetranslate-flash-realtime` | 60, source can be named | Same | — | Same | Same |
 | OpenAI | `gpt-realtime-translate` | Hears 70+, outputs 13 | Every target language, server's voice | — | `wss://api.openai.com/v1/realtime/translations` | `Authorization: Bearer` |
-| Gemini (Google) | `gemini-3.5-live-translate-preview` | 54 | Every target language, server's voice | — | `wss://generativelanguage.googleapis.com/ws/…BidiGenerateContent` | `key=` URL parameter |
+| Gemini (Google) | `gemini-4-live-translate` | 76 | Every target language, server's voice | — | `wss://generativelanguage.googleapis.com/ws/…BidiGenerateContent` | `key=` URL parameter |
 | Doubao Simultaneous Interpretation (Volcengine) | Doubao SI 2.0 | 20, each pair with Chinese or English; source must be named | 8 target languages, the speaker's cloned voice or 2 presets | ✓ | `wss://openspeech.bytedance.com/api/v4/ast/v2/translate` | `X-Api-Key` + `X-Api-Resource-Id` |
-| Baidu Realtime Speech Translation | none (the START frame names the pair) | 40, both languages must be named | — (TTS comes back as mp3, which this app does not play) | — | `wss://aip.baidubce.com/ws/realtime_speech_trans` | `app_id` + `app_key` in the START frame |
+| Baidu Realtime Speech Translation | none (the START frame names the pair) | 45, both languages must be named | — (TTS comes back as mp3, which this app does not play) | — | `wss://aip.baidubce.com/ws/realtime_speech_trans` | `app_id` + `app_key` in the START frame |
 
 **Prices** (each vendor's official list price, checked 2026-11, promotions excluded; the console has the final word)
 
@@ -116,7 +116,7 @@ The `.debug` test package and official package are separate apps; settings/histo
 | Qwen3.8 | Per 1M tokens: audio in $7.5, text out $20, audio out $30 (Singapore); $5.653 / $14.133 / $22.613 (Beijing) | ~$0.003 per minute heard (Singapore); reading aloud ~$0.023 per minute more | Beijing: switch it on at the [free quota page](https://bailian.console.aliyun.com/cn-beijing/costing-balance/free-quota?model=livetranslate); Singapore: granted automatically once Model Studio is activated |
 | Qwen3.5 | Singapore as Qwen3.8; Beijing $5.501 / $13.752 / $22.003 | Same | No longer for new users (since 2026-10-29) |
 | OpenAI | $0.034 / minute (by input audio length) | $0.034 | None |
-| Gemini | Per 1M tokens: audio in $3.50, audio out $21.00 (preview pricing) | $0.0053 heard + $0.0315 spoken, ~$0.0368 combined per Google | Free tier, limits as shown in [AI Studio](https://aistudio.google.com/rate-limit) |
+| Gemini | Per 1M tokens: audio in $3.50, audio out $21.00 | $0.0053 heard + $0.0315 spoken, ~$0.0368 combined per Google | Free tier, limits as shown in [AI Studio](https://aistudio.google.com/rate-limit) |
 | Doubao SI | Per 1M tokens: input ¥80, text out ¥80, audio out ¥300 (pay as you go); prepaid packs work out to ¥40–56 per 1M | ~¥0.03 per minute heard; reading aloud ~¥0.45 per minute more | 1M tokens, granted once the interpretation model is switched on by hand under [Activation](https://console.volcengine.com/speech/new/setting/activate) |
 | Baidu Realtime Speech Translation | ¥10 per hour (pay as you go, successful calls only); prepaid hour packs work out to ¥8.5–9.5 | ~¥0.17 | 2 hours for a verified individual, 10 for a company, claimed in the [console](https://console.bce.baidu.com/ai-engine/machinetranslation/overview/index?type=5) |
 
@@ -145,7 +145,7 @@ Settings come in three groups — Connection, Translation, Advanced:
 |---|---|
 | API | Which message format to speak: **Qwen3.5**, **Qwen3.8** (Alibaba Cloud Model Studio), **OpenAI**, **Gemini Live Translate** (Google), **Doubao Simultaneous Interpretation** (Volcengine). Both Qwen APIs share the Model Studio key. Switching remembers each API's model and each vendor's custom URL |
 | API Key | One per vendor; desktop prefers the OS credential store, while Android currently uses plaintext private configuration — see below. Get one from the [Model Studio console](https://bailian.console.aliyun.com/ap-southeast-1/model/settings/api-key) (the link follows the region), [OpenAI](https://platform.openai.com/api-keys), [Google AI Studio](https://aistudio.google.com/apikey) or the [Doubao Speech console](https://console.volcengine.com/speech/new/setting/apikeys); the settings page links to each. A Doubao key only works once simultaneous interpretation is switched on under [Activation](https://console.volcengine.com/speech/new/setting/activate) |
-| Model | Pick a preset or "Custom…" for any model ID. Presets: Qwen3.8 (60 languages, default), Qwen3.5 (60), `gpt-realtime-translate` (13 output languages), `gemini-3.5-live-translate-preview` (54), Doubao Simultaneous Interpretation 2.0 (20; the endpoint takes no model name, so this is display only). The language pickers list only what the current model supports, and a language it cannot handle falls back automatically |
+| Model | Pick a preset or "Custom…" for any model ID. Presets: Qwen3.8 (60 languages, default), Qwen3.5 (60), `gpt-realtime-translate` (13 output languages), `gemini-4-live-translate` (76), Doubao Simultaneous Interpretation 2.0 (20; the endpoint takes no model name, so this is display only). The language pickers list only what the current model supports, and a language it cannot handle falls back automatically |
 | Region | Qwen only. China (Beijing) / Singapore — the only regions serving the LiveTranslate models today |
 | Workspace ID | Qwen only, **optional.** Leave blank for the shared endpoint `dashscope[-intl].aliyuncs.com`; filling it in uses your workspace's dedicated domain `{id}.{region}.maas.aliyuncs.com`. Beijing IDs look like `llm-…`, Singapore ones like `ws-…` |
 | Terminology | **Optional.** Add, edit, or delete a canonical source, recognition aliases, preferred translation, and target language in Settings. Local mode corrects exact aliases after Whisper transcription and sends matched terms to translation; similar words from recent context are tentative translation hints only. Qwen receives applicable terms as native hotwords at session start (up to 1,000 phrases including aliases). Existing hotwords migrate with their all-target behavior. The dedicated OpenAI realtime translation, Gemini Live Translate and Doubao Simultaneous Interpretation protocols have no supported terminology setting; edits take effect on the next session |
@@ -280,7 +280,6 @@ macOS and Linux bundles cannot be cross-compiled from Windows, so
 
 Releasing goes draft → each of the four platforms uploads → **publish only after all builds and main CI pass for that commit**. A failure leaves the release as a draft. Tags must match `[package] version` in `src-tauri/Cargo.toml`.
 The Android emulator suite has been removed from CI (the 16 KB image kept crashing on runners); verify locally on an emulator or a device before releasing — see [Android testing](development/android-testing.md).
-Releases still require real successful smoke jobs for both page sizes on the exact commit, with a full manual run when needed; see [Android testing](development/android-testing.md).
 
 The version lives in exactly one place: `[package] version` in `src-tauri/Cargo.toml`.
 `tauri.conf.json` omits the `version` field so Tauri falls back to Cargo.toml, and

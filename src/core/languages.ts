@@ -1,8 +1,9 @@
 import type { Protocol } from "./store";
 import { tw } from "./s2t";
 
-// Languages supported by qwen3.5-livetranslate-flash-realtime.
-// `tts: true` = the model can also speak this language (the "read aloud" switch).
+// Every language some protocol can translate into. The table started as Qwen3.5's list; the
+// tail below is Gemini's extra languages, which Qwen does not cover (see QWEN_CODES).
+// `tts: true` = Qwen3.5, the only protocol with a per-language speak list, reads it aloud.
 const TABLE = `
 zh|中文|Chinese|1
 zh-TW|繁體中文|Traditional Chinese|1
@@ -65,6 +66,28 @@ sl|斯洛文尼亚语|Slovenian|0
 sw|斯瓦希里语|Swahili|0
 tg|塔吉克语|Tajik|0
 uk|乌克兰语|Ukrainian|0
+ak|阿坎语|Akan|0
+am|阿姆哈拉语|Amharic|0
+eu|巴斯克语|Basque|0
+ha|豪萨语|Hausa|0
+hy|亚美尼亚语|Armenian|0
+ka|格鲁吉亚语|Georgian|0
+km|高棉语|Khmer|0
+lo|老挝语|Lao|0
+lt|立陶宛语|Lithuanian|0
+mn|蒙古语|Mongolian|0
+my|缅甸语|Burmese|0
+ne|尼泊尔语|Nepali|0
+rw|卢旺达语|Kinyarwanda|0
+sd|信德语|Sindhi|0
+si|僧伽罗语|Sinhala|0
+sq|阿尔巴尼亚语|Albanian|0
+sr|塞尔维亚语|Serbian|0
+su|巽他语|Sundanese|0
+ta|泰米尔语|Tamil|0
+te|泰卢固语|Telugu|0
+uz|乌兹别克语|Uzbek|0
+zu|祖鲁语|Zulu|0
 `;
 
 export interface Lang {
@@ -87,7 +110,7 @@ export const MODEL_QWEN3_5 = "qwen3.5-livetranslate-flash-realtime";
 export const MODEL_QWEN3_8 = "qwen3.8-livetranslate-flash-realtime";
 export const MODEL_QWEN3 = "qwen3-livetranslate-flash-realtime";
 export const MODEL_OPENAI = "gpt-realtime-translate";
-export const MODEL_GEMINI = "gemini-3.5-live-translate-preview";
+export const MODEL_GEMINI = "gemini-4-live-translate";
 /** Display only: the Volcengine AST endpoint takes no model name. */
 export const MODEL_VOLC = "doubao-ast-2.0";
 /** Display only: Baidu's endpoint takes no model name either; the START frame names the pair. */
@@ -100,12 +123,14 @@ export type Vendor = "qwen" | "openai" | "gemini" | "volc" | "baidu";
 const QWEN3_CODES = new Set(
   "en zh ru fr de pt es it id ko ja vi th ar yue hi el tr".split(" ")
 );
+/** Qwen3.5/3.8: their own 60, spelled out so the shared table can also carry languages
+ *  only other protocols serve — including our 繁體中文, which the Qwen API has no code for.
+ *  The order here does not matter; the pickers follow TABLE. */
+const QWEN_CODES = new Set(
+  "zh en ja ko fr de es pt ru it ar id th vi tr hi ms nl ur nb sv da he fi pl is cs fil fa yue el af ast az be bg bn bs ca ceb et gl gu hr hu jv kk kn ky lv mk ml mr pa ro sk sl sw tg uk".split(" ")
+);
 /** gpt-realtime-translate hears 70+ languages but speaks only these 13 (all tts-capable). */
 const OPENAI_CODES = new Set("es pt fr ja ru zh de ko hi id vi it en".split(" "));
-
-/** Qwen Livetranslate offers the table's languages except the script split its API
- *  has no code for; its 18-language subset (the retired Qwen3) is handled separately. */
-const QWEN_CODES = new Set(LANGUAGES.map((l) => l.code).filter((c) => c !== "zh-TW"));
 
 /** Of this table, the ones Gemini Live Translate's 70+ language list does not include. */
 const GEMINI_MISSING = new Set("yue ast bs ceb ky tg".split(" "));
@@ -117,12 +142,12 @@ const VOLC_CODES = new Set("zh en de fr es id ja pt ko tr ms nl ro pl cs ar th v
 const VOLC_SPEAKS = new Set("zh en de fr es id ja pt".split(" "));
 
 /**
- * Baidu realtime speech translation: its own 45-language list, minus the ones this app's
- * table does not carry (`km`, `ne`, `si`, `sr`, `hy`). Baidu spells several codes
- * differently (`jp`, `kor`, `fra`, …); `baiduCode` in src-tauri/src/config.rs maps them.
+ * Baidu realtime speech translation: its 45-language list, all of which the shared table now
+ * carries. Baidu spells several codes differently (`jp`, `kor`, `fra`, …); `baidu_code` in
+ * src-tauri/src/config.rs maps them.
  */
 const BAIDU_CODES = new Set(
-  "zh en yue ja ko fr es th ar ru pt de it el nl pl bg da fi cs ro sv hu vi id ca he hi ms nb is fil hr lv bn af sk sw tr uk".split(" ")
+  "zh en yue ja ko fr es th ar ru pt de it el nl pl bg da fi cs ro sv hu vi id ca he hi ms nb is fil hr lv bn af sk sw tr uk hy km ne si sr".split(" ")
 );
 
 /**
@@ -188,10 +213,10 @@ export interface Preset {
 
 /** The models offered per protocol; the first is the protocol's default. */
 export const PRESETS: Record<Protocol, Preset[]> = {
-  qwen35: [{ id: MODEL_QWEN3_5, name: "Qwen3.5", langs: 60 }],
-  qwen38: [{ id: MODEL_QWEN3_8, name: "Qwen3.8", langs: 60 }],
+  qwen35: [{ id: MODEL_QWEN3_5, name: "Qwen3.5", langs: QWEN_CODES.size }],
+  qwen38: [{ id: MODEL_QWEN3_8, name: "Qwen3.8", langs: QWEN_CODES.size }],
   openai: [{ id: MODEL_OPENAI, name: "GPT-Realtime-Translate", langs: 13 }],
-  gemini: [{ id: MODEL_GEMINI, name: "Gemini 3.5 Live Translate", langs: 55 }],
+  gemini: [{ id: MODEL_GEMINI, name: "Gemini 4 Live Translate", langs: GEMINI_CODES.size }],
   volc: [{ id: MODEL_VOLC, name: "豆包同声传译 2.0", langs: 20 }],
   baidu: [{ id: MODEL_BAIDU, name: "百度实时语音翻译", langs: BAIDU_CODES.size }],
 };
@@ -199,6 +224,19 @@ export const PRESETS: Record<Protocol, Preset[]> = {
 /** Short display name: the preset's own, or the raw id for a custom model. */
 export function modelName(protocol: Protocol, model: string): string {
   return PRESETS[protocol].find((p) => p.id === model)?.name ?? (model || PRESETS[protocol][0].name);
+}
+
+/**
+ * Preset IDs that have since moved on, per protocol. Google still serves Gemini 3.5, but a
+ * config that keeps naming it would pin that install to the older model forever.
+ */
+const RENAMED_MODELS: Partial<Record<Protocol, Record<string, string>>> = {
+  gemini: { "gemini-3.5-live-translate-preview": MODEL_GEMINI },
+};
+
+/** The model a saved config should use now: a retired preset's successor, otherwise itself. */
+export function currentModel(protocol: Protocol, model: string): string {
+  return RENAMED_MODELS[protocol]?.[model] ?? model;
 }
 
 /** Codes the given model can actually translate into. Qwen3 is a model of the Qwen3.5

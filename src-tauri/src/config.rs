@@ -20,7 +20,7 @@ pub const ASR_MODEL: &str = "qwen3-asr-flash-realtime";
 pub const MODEL_OPENAI: &str = "gpt-realtime-translate";
 /// Without a transcription model the OpenAI session sends no source transcript at all.
 pub const OPENAI_ASR_MODEL: &str = "gpt-realtime-whisper";
-pub const MODEL_GEMINI: &str = "gemini-3.5-live-translate-preview";
+pub const MODEL_GEMINI: &str = "gemini-4-live-translate";
 /// Display only: the AST endpoint takes no model name.
 pub const MODEL_VOLC: &str = "doubao-ast-2.0";
 /// Display only: Baidu's realtime translation endpoint takes no model name either; the
@@ -279,6 +279,12 @@ fn baidu_code(code: &str) -> &str {
         "af" => "afr",
         "sw" => "swa",
         "uk" => "ukr",
+        // Not in the original 40; the table only gained them with Gemini's languages.
+        "km" => "hkm",
+        "ne" => "nep",
+        "si" => "sin",
+        "sr" => "srp",
+        "hy" => "arm",
         other => other,
     }
 }
@@ -1056,6 +1062,18 @@ mod tests {
     }
 
     #[test]
+    fn baidu_maps_the_languages_the_table_gained_with_gemini() {
+        // These five were only added to the app's table for Gemini; Baidu spells them its
+        // own way, so the START frame must not send the raw codes.
+        for (baidu, code) in [("hkm", "km"), ("nep", "ne"), ("sin", "si"), ("srp", "sr"), ("arm", "hy")] {
+            assert_eq!(baidu_code(code), baidu);
+        }
+        // Codes Baidu spells the same way still pass through untouched.
+        assert_eq!(baidu_code("zh"), "zh");
+        assert_eq!(baidu_code("uk"), "ukr");
+    }
+
+    #[test]
     fn baidu_reads_status_from_data_and_only_calls_nonzero_codes_errors() {
         let mut b = qwen(Region::Beijing, "");
         b.protocol = Protocol::Baidu;
@@ -1202,7 +1220,7 @@ mod tests {
         // once the payload itself parses): transcription switches on `setup`,
         // translationConfig under generationConfig.
         let setup = &g.session_update()["setup"];
-        assert_eq!(setup["model"], "models/gemini-3.5-live-translate-preview");
+        assert_eq!(setup["model"], "models/gemini-4-live-translate");
         let cfg = &setup["generationConfig"];
         assert_eq!(cfg["responseModalities"], serde_json::json!(["AUDIO"]));
         assert_eq!(cfg["translationConfig"]["targetLanguageCode"], "zh-Hans");
