@@ -451,10 +451,16 @@ const advancedOpen = !!settings.url;
       </label>
     </section>
 
-    <!-- The field carries its own name, so the group title stays a plain heading. -->
+    <!-- Hotwords are a field of Qwen's API only, so that group is Qwen's alone. The glossary is
+         ours: local mode applies it after Whisper, and a remote protocol that cannot apply it is
+         told so by the editor itself. It must stay visible in both. -->
     <section v-if="isQwen" class="group">
       <h3>{{ t("groupTranslate") }}</h3>
       <Hotwords />
+    </section>
+
+    <section class="group">
+      <h3>{{ t("glossary") }}</h3>
       <GlossaryEditor :disabled="isRunning()" :mode="settings.mode" :protocol="settings.protocol" />
     </section>
 
