@@ -308,7 +308,7 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::channel(32);
         crate::decode::stream_file(&path, 16_000, tx, Arc::new(AtomicBool::new(false)), |_, _| {}).unwrap();
         let mut decoded = Vec::new();
-        while let Ok(chunk) = rx.try_recv() { decoded.extend(chunk); }
+        while let Ok(chunk) = rx.try_recv() { decoded.extend(chunk.samples); }
         assert!((16_000..=19_000).contains(&decoded.len()), "decoded {} samples", decoded.len());
         assert!(decoded.iter().any(|sample| sample.abs() > 1_000));
         assert!(std::fs::metadata(&path).unwrap().len() < 40_000);
@@ -329,7 +329,7 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::channel(16);
         crate::decode::stream_file(&path, 16_000, tx, Arc::new(AtomicBool::new(false)), |_, _| {}).unwrap();
         let mut decoded = Vec::new();
-        while let Ok(chunk) = rx.try_recv() { decoded.extend(chunk); }
+        while let Ok(chunk) = rx.try_recv() { decoded.extend(chunk.samples); }
         assert!((7_500..=9_000).contains(&decoded.len()), "decoded {} samples", decoded.len());
         assert!(decoded.iter().any(|sample| sample.abs() > 1_000));
         std::fs::remove_file(path).unwrap();

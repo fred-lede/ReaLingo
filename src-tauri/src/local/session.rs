@@ -1,6 +1,7 @@
 use super::{asr::SubtitleSegment, glossary::GlossaryMatcher, AsrEngine, LocalModels, LocalTranslator, speaker::SpeakerEngine};
 use crate::speakers::roster::Roster;
 use crate::audio::mix::{Side, Sides};
+use crate::audio::PathFrame;
 use crate::speakers::segments::SegmentTable;
 use super::backend_status::BackendStatus;
 use crate::{
@@ -505,7 +506,7 @@ impl LocalSession {
         settings: &Settings,
         target_language_name: &str,
         live_capture: bool,
-        mut audio_rx: Receiver<Vec<i16>>,
+        mut audio_rx: Receiver<PathFrame>,
         stop: &Arc<AtomicBool>,
         models: &mut LocalModels,
     ) -> Result<(), String> {
@@ -631,7 +632,7 @@ impl LocalSession {
         app: &AppHandle,
         settings: &Settings,
         live_capture: bool,
-        audio_rx: &mut Receiver<Vec<i16>>,
+        audio_rx: &mut Receiver<PathFrame>,
         stop: &Arc<AtomicBool>,
         asr: &dyn AsrEngine,
         matcher: &GlossaryMatcher,
@@ -664,8 +665,10 @@ impl LocalSession {
         let mut hop = HOP;
         let mut last_reported = asr.backend_status();
         loop {
+            // The side is carried for the labelling below; the segmenter does not care which
+            // path a chunk came from, only that the chunks keep their order.
             let chunk = audio_rx.blocking_recv();
-            if let Some(samples) = chunk {
+            if let Some(PathFrame { samples, .. }) = chunk {
                 hop = hop_for_queue(audio_rx.len(), live_capture, &mut catching_up);
                 for window in segmenter.push(&samples, hop) {
                     let decision = vad_decision(&mut vad, app, &window.samples);

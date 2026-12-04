@@ -192,7 +192,7 @@ pub fn endpoints_differ(mic_id: &str, sys_id: &str) -> bool {
 pub fn start(
     id: &str,
     rate: u32,
-    tx: Sender<Vec<i16>>,
+    tx: Sender<PathFrame>,
     level: InputLevel,
     dropped: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
@@ -200,10 +200,15 @@ pub fn start(
     recording_path: Option<PathBuf>,
     on_recording: impl FnOnce(Result<PathBuf>) + Send + 'static,
 ) -> Result<Option<std::thread::JoinHandle<()>>> {
+    // The label comes from the endpoint the frontend picked, taken before any rewriting below:
+    // on macOS a system capture becomes one of our tap's input devices, and that id would
+    // report the far end as this side.
+    let side = side_of_id(id);
+
     #[cfg(target_os = "android")]
     {
         let _ = (dropped, recording_path, on_recording);
-        return android::start(rate, tx, level, stop).map(|_| None);
+        return android::start(rate, side, tx, level, stop).map(|_| None);
     }
     // Linux system audio never reaches cpal — it is a `parec` pipe, which owns its own
     // thread and reports failure synchronously already.
@@ -211,13 +216,13 @@ pub fn start(
     if let Some(source) = id.strip_prefix(SYS).and_then(|r| r.strip_prefix(SEP)) {
         let _ = dropped;
         let _ = (recording_path, on_recording);
-        pulse::start(source, rate, tx, level, stop)?;
+        pulse::start(source, rate, side, tx, level, stop)?;
         return Ok(None);
     }
 
     #[cfg(windows)]
     if exclude_self && is_default_output(id) {
-        let pipe = Pipe::new(wasapi::RATE, wasapi::CHANNELS as usize, rate, tx, level, dropped);
+        let pipe = Pipe::new(wasapi::RATE, wasapi::CHANNELS as usize, rate, side, tx, level, dropped);
         return wasapi::start(pipe, stop, recording_path, on_recording).map(Some);
     }
     #[cfg(not(any(windows, target_os = "macos")))]
@@ -245,7 +250,7 @@ pub fn start(
                 return;
             }
         };
-        let (stream, finish) = match build(&id, rate, tx, level, dropped, recording_path) {
+        let (stream, finish) = match build(&id, rate, side, tx, level, dropped, recording_path) {
             Ok(s) => s,
             Err(e) => {
                 let _ = ready_tx.send(Err(e.to_string()));
@@ -285,14 +290,14 @@ fn is_default_output(id: &str) -> bool {
         .is_some_and(|d| d.to_string() == target)
 }
 
-fn build(id: &str, rate: u32, tx: Sender<Vec<i16>>, level: InputLevel, dropped: Arc<AtomicU64>, recording_path: Option<PathBuf>) -> Result<(cpal::Stream, Option<crate::recording::Finish>)> {
+fn build(id: &str, rate: u32, side: Option<mix::Side>, tx: Sender<PathFrame>, level: InputLevel, dropped: Arc<AtomicU64>, recording_path: Option<PathBuf>) -> Result<(cpal::Stream, Option<crate::recording::Finish>)> {
     let (device, supported) = find(id)?;
     let sample_format = supported.sample_format();
     let channels = supported.channels() as usize;
     let in_rate = supported.sample_rate();
     let config: cpal::StreamConfig = supported.into();
 
-    let mut pipe = Pipe::new(in_rate, channels, rate, tx, level, dropped);
+    let mut pipe = Pipe::new(in_rate, channels, rate, side, tx, level, dropped);
     let (mut recording, finish) = if let Some(path) = recording_path {
         let (tap, finish) = crate::recording::start(path, in_rate, channels as u16)?;
         (Some(tap), Some(finish))
@@ -364,10 +369,12 @@ pub struct PathFrame {
 
 /// Where the capture layer's audio goes. A meeting can be recognised as one mixed stream (the
 /// cloud protocol, and every session that predates per-path recognition) or as the two paths
-/// separately; the meter and the stereo file see the mix either way.
+/// separately; the meter and the stereo file see the mix either way. Both sinks take the same
+/// frame so the session has one queue type whatever the source is - a mixed frame simply has
+/// no side to name.
 #[derive(Default)]
 pub struct Sinks {
-    pub mixed: Option<Sender<Vec<i16>>>,
+    pub mixed: Option<Sender<PathFrame>>,
     pub paths: Option<Sender<PathFrame>>,
 }
 
@@ -440,8 +447,8 @@ pub(crate) fn side_timeline(
 /// closed. A path that ends is answered with silence inside `run_paths`, so the surviving one
 /// keeps going.
 pub(crate) async fn pump_paths(
-    mic_rx: &mut tokio::sync::mpsc::Receiver<Vec<i16>>,
-    sys_rx: &mut tokio::sync::mpsc::Receiver<Vec<i16>>,
+    mic_rx: &mut tokio::sync::mpsc::Receiver<PathFrame>,
+    sys_rx: &mut tokio::sync::mpsc::Receiver<PathFrame>,
     mixer: &mut mix::Mixer,
     sides: &Arc<std::sync::Mutex<mix::Sides>>,
     level: &InputLevel,
@@ -454,22 +461,22 @@ pub(crate) async fn pump_paths(
         let event = if mic_open && sys_open {
             tokio::select! {
                 chunk = mic_rx.recv() => match chunk {
-                    Some(chunk) => PathEvent::Mic(chunk),
+                    Some(frame) => PathEvent::Mic(frame.samples),
                     None => { mic_open = false; PathEvent::MicEnded }
                 },
                 chunk = sys_rx.recv() => match chunk {
-                    Some(chunk) => PathEvent::Sys(chunk),
+                    Some(frame) => PathEvent::Sys(frame.samples),
                     None => { sys_open = false; PathEvent::SysEnded }
                 },
             }
         } else if mic_open {
             match mic_rx.recv().await {
-                Some(chunk) => PathEvent::Mic(chunk),
+                Some(frame) => PathEvent::Mic(frame.samples),
                 None => { mic_open = false; PathEvent::MicEnded }
             }
         } else {
             match sys_rx.recv().await {
-                Some(chunk) => PathEvent::Sys(chunk),
+                Some(frame) => PathEvent::Sys(frame.samples),
                 None => { sys_open = false; PathEvent::SysEnded }
             }
         };
@@ -504,7 +511,7 @@ pub(crate) async fn pump_paths(
 /// words survive a loud far end; the mix is what still feeds a cloud session.
 async fn send_pair(chunk: mix::MixedChunk, sinks: &Sinks, dropped: &Arc<AtomicU64>) {
     if let Some(tx) = &sinks.mixed {
-        if tx.send(chunk.mixed).await.is_err() {
+        if tx.send(PathFrame { side: None, samples: chunk.mixed }).await.is_err() {
             dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -547,8 +554,8 @@ pub fn start_mix(
     recording_path: Option<PathBuf>,
     on_recording: impl FnOnce(Result<PathBuf>) + Send + 'static,
 ) -> Result<Option<std::thread::JoinHandle<()>>> {
-    let (mic_tx, mut mic_rx) = tokio::sync::mpsc::channel::<Vec<i16>>(32);
-    let (sys_tx, mut sys_rx) = tokio::sync::mpsc::channel::<Vec<i16>>(32);
+    let (mic_tx, mut mic_rx) = tokio::sync::mpsc::channel::<PathFrame>(32);
+    let (sys_tx, mut sys_rx) = tokio::sync::mpsc::channel::<PathFrame>(32);
     let mic_path = match start(
         mic_id,
         rate,
@@ -686,13 +693,14 @@ pub(crate) struct Pipe {
     pcm: Vec<i16>,
     chunk: usize,
     channels: usize,
-    tx: Sender<Vec<i16>>,
+    tx: Sender<PathFrame>,
+    side: Option<mix::Side>,
     level: InputLevel,
     dropped: Arc<AtomicU64>,
 }
 
 impl Pipe {
-    pub(crate) fn new(in_rate: u32, channels: usize, out_rate: u32, tx: Sender<Vec<i16>>, level: InputLevel, dropped: Arc<AtomicU64>) -> Self {
+    pub(crate) fn new(in_rate: u32, channels: usize, out_rate: u32, side: Option<mix::Side>, tx: Sender<PathFrame>, level: InputLevel, dropped: Arc<AtomicU64>) -> Self {
         Self {
             resampler: Resampler::new(in_rate, out_rate),
             mono: Vec::new(),
@@ -700,6 +708,7 @@ impl Pipe {
             chunk: chunk_samples(out_rate),
             channels,
             tx,
+            side,
             level,
             dropped,
         }
@@ -721,7 +730,7 @@ impl Pipe {
                 / chunk.len().max(1) as f32;
             self.level.store_rms(mean.sqrt());
             // Never block the audio thread: if the uplink is backed up, drop the chunk.
-            if let Err(error) = self.tx.try_send(chunk) {
+            if let Err(error) = self.tx.try_send(PathFrame { side: self.side, samples: chunk }) {
                 if matches!(error, tokio::sync::mpsc::error::TrySendError::Full(_)) {
                     self.dropped.fetch_add(1, Ordering::Relaxed);
                 }
@@ -789,19 +798,19 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async move {
-            let (mic_tx, mut mic_rx) = tokio::sync::mpsc::channel::<Vec<i16>>(8);
-            let (sys_tx, mut sys_rx) = tokio::sync::mpsc::channel::<Vec<i16>>(8);
-            let (tx, mut model_rx) = tokio::sync::mpsc::channel::<Vec<i16>>(64);
+            let (mic_tx, mut mic_rx) = tokio::sync::mpsc::channel::<PathFrame>(8);
+            let (sys_tx, mut sys_rx) = tokio::sync::mpsc::channel::<PathFrame>(8);
+            let (tx, mut model_rx) = tokio::sync::mpsc::channel::<PathFrame>(64);
             let sinks = Sinks { mixed: Some(tx), paths: None };
             let sides = Arc::new(std::sync::Mutex::new(mix::Sides::new(10)));
             let rate = 16_000u32;
             let spoken = vec![1_000i16; (rate / 10) as usize];
             let fed = tokio::spawn(async move {
                 for _ in 0..3 {
-                    mic_tx.send(spoken.clone()).await.unwrap();
+                    mic_tx.send(PathFrame { side: Some(mix::Side::Near), samples: spoken.clone() }).await.unwrap();
                 }
                 for _ in 0..3 {
-                    sys_tx.send(spoken.clone()).await.unwrap();
+                    sys_tx.send(PathFrame { side: Some(mix::Side::Far), samples: spoken.clone() }).await.unwrap();
                 }
             });
             let mut mixer = mix::Mixer::new(rate);
@@ -842,8 +851,8 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async move {
-            let (mic_tx, mut mic_rx) = tokio::sync::mpsc::channel::<Vec<i16>>(8);
-            let (sys_tx, mut sys_rx) = tokio::sync::mpsc::channel::<Vec<i16>>(8);
+            let (mic_tx, mut mic_rx) = tokio::sync::mpsc::channel::<PathFrame>(8);
+            let (sys_tx, mut sys_rx) = tokio::sync::mpsc::channel::<PathFrame>(8);
             let (tx, mut model_rx) = tokio::sync::mpsc::channel::<PathFrame>(64);
             let sinks = Sinks { mixed: None, paths: Some(tx) };
             let sides = Arc::new(std::sync::Mutex::new(mix::Sides::new(10)));
@@ -851,11 +860,11 @@ mod tests {
             let spoken = vec![1_000i16; (rate / 10) as usize];
             let fed = tokio::spawn(async move {
                 for _ in 0..2 {
-                    mic_tx.send(spoken.clone()).await.unwrap();
+                    mic_tx.send(PathFrame { side: Some(mix::Side::Near), samples: spoken.clone() }).await.unwrap();
                 }
                 drop(mic_tx); // the microphone is unplugged here
                 for _ in 0..4 {
-                    sys_tx.send(spoken.clone()).await.unwrap();
+                    sys_tx.send(PathFrame { side: Some(mix::Side::Far), samples: spoken.clone() }).await.unwrap();
                 }
             });
             let mut mixer = mix::Mixer::new(rate);
@@ -952,9 +961,9 @@ mod tests {
     fn full_audio_channel_counts_dropped_chunks() {
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
         let dropped = Arc::new(AtomicU64::new(0));
-        let mut pipe = Pipe::new(16_000, 1, 16_000, tx, InputLevel::new(), dropped.clone());
+        let mut pipe = Pipe::new(16_000, 1, 16_000, None, tx, InputLevel::new(), dropped.clone());
         pipe.feed(&vec![0.25; 3_200]);
-        assert_eq!(rx.try_recv().unwrap().len(), 1_600);
+        assert_eq!(rx.try_recv().unwrap().samples.len(), 1_600);
         assert_eq!(dropped.load(Ordering::Relaxed), 1);
     }
 
@@ -976,13 +985,13 @@ mod tests {
     fn the_rms_is_measured_on_the_audio_that_is_sent() {
         let (tx, mut rx) = tokio::sync::mpsc::channel(16);
         let level = InputLevel::new();
-        let mut pipe = Pipe::new(16_000, 1, 16_000, tx, level.clone(), Arc::new(AtomicU64::new(0)));
+        let mut pipe = Pipe::new(16_000, 1, 16_000, None, tx, level.clone(), Arc::new(AtomicU64::new(0)));
         // A quarter of full scale, for long enough for the smoothed reading to settle.
         let amplitude = 0.25_f32;
         for _ in 0..200 {
             pipe.feed(&vec![amplitude; 1_600]);
         }
-        let sent = rx.try_recv().expect("a chunk should have been sent");
+        let sent = rx.try_recv().expect("a chunk should have been sent").samples;
         let sent_rms = (sent.iter().map(|&s| (s as f32 / 32768.0).powi(2)).sum::<f32>() / sent.len() as f32).sqrt();
         assert!((level.rms() - sent_rms).abs() < 0.01, "level {} vs sent {}", level.rms(), sent_rms);
     }
@@ -1010,7 +1019,7 @@ mod tests {
     fn a_quiet_input_reports_a_quiet_rms() {
         let (tx, _rx) = tokio::sync::mpsc::channel(16);
         let level = InputLevel::new();
-        let mut pipe = Pipe::new(16_000, 1, 16_000, tx, level.clone(), Arc::new(AtomicU64::new(0)));
+        let mut pipe = Pipe::new(16_000, 1, 16_000, None, tx, level.clone(), Arc::new(AtomicU64::new(0)));
         // A microphone at a low gain: about 0.0067 rms, well under what a remote
         // service needs to hear it.
         let amplitude = 0.0067_f32;
@@ -1036,7 +1045,7 @@ pub async fn probe(id: String) -> Result<usize> {
     };
     let result = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await
         .map_err(|_| anyhow!("audio source did not deliver frames within 3s"))
-        .and_then(|samples| samples.map(|s| s.len()).ok_or_else(|| anyhow!("audio capture stopped")));
+        .and_then(|frame| frame.map(|f| f.samples.len()).ok_or_else(|| anyhow!("audio capture stopped")));
     stop.store(true, Ordering::Relaxed);
     if let Some(handle) = _handle { let _ = handle.join(); }
     result

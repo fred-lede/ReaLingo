@@ -124,7 +124,8 @@ fn parse_sources(text: &str) -> Vec<Monitor> {
 pub fn start(
     source: &str,
     rate: u32,
-    tx: Sender<Vec<i16>>,
+    side: Option<crate::audio::mix::Side>,
+    tx: Sender<crate::audio::PathFrame>,
     level: crate::audio::InputLevel,
     stop: Arc<AtomicBool>,
 ) -> Result<()> {
@@ -169,7 +170,7 @@ pub fn start(
             level.store_rms(mean.sqrt());
 
             // Never block: a backed-up uplink drops audio rather than stalling the reader.
-            let _ = tx.try_send(pcm);
+            let _ = tx.try_send(crate::audio::PathFrame { side, samples: pcm });
         }
         reap(&mut child);
         level.reset();

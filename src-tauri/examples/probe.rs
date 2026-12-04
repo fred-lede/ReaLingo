@@ -98,7 +98,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let rate = settings.sample_rate();
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<i16>>(64);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
     let stop = Arc::new(AtomicBool::new(false));
     let file = std::path::PathBuf::from(path);
     std::thread::spawn(move || {
@@ -110,7 +110,7 @@ async fn main() -> anyhow::Result<()> {
     let (wire, sid) = (settings.clone(), session.clone());
     let uplink = tokio::spawn(async move {
         let mut chunks = 0u32;
-        while let Some(chunk) = rx.recv().await {
+        while let Some(chunk) = rx.recv().await.map(|frame| frame.samples) {
             let mut bytes = Vec::with_capacity(chunk.len() * 2);
             for s in &chunk {
                 bytes.extend_from_slice(&s.to_le_bytes());

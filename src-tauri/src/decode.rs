@@ -25,7 +25,7 @@ const CHUNK_PACE: Duration = Duration::from_millis(80);
 pub fn stream_file(
     path: &Path,
     rate: u32,
-    tx: Sender<Vec<i16>>,
+    tx: Sender<crate::audio::PathFrame>,
     stop: Arc<AtomicBool>,
     mut progress: impl FnMut(f64, Option<f64>),
 ) -> Result<()> {
@@ -35,7 +35,8 @@ pub fn stream_file(
             return false;
         }
         let len = chunk.len();
-        if tx.blocking_send(chunk).is_err() {
+        // One track, so no path to name: the session reads it as whatever the file says.
+        if tx.blocking_send(crate::audio::PathFrame { side: None, samples: chunk }).is_err() {
             return false; // socket closed
         }
         sent += len as u64;

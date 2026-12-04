@@ -171,6 +171,19 @@ mod recording_source_tests {
     }
 
     #[test]
+    fn a_local_meeting_is_recognised_by_path_a_cloud_one_is_not() {
+        let mix = Source::Mix { mic_id: "mic|A".into(), sys_id: "sys|B".into(), record: false, format: RecordingFormat::Wav };
+        assert!(local_paths(&mix, ExecutionMode::Local), "two endpoints, local models: each side gets its own words");
+        assert!(!local_paths(&mix, ExecutionMode::Remote), "a cloud protocol is fed one stream, whatever the capture looks like");
+        // The same device on both paths - a USB conference speakerphone - is one microphone
+        // hearing the room: two streams would write the same sentence twice.
+        let shared = Source::Mix { mic_id: "mic|A".into(), sys_id: "sys|A".into(), record: false, format: RecordingFormat::Wav };
+        assert!(!local_paths(&shared, ExecutionMode::Local), "one endpoint is one path, however it is picked twice");
+        let one = Source::Device { id: "mic|A".into(), record: false, format: RecordingFormat::Wav };
+        assert!(!local_paths(&one, ExecutionMode::Local), "a single source has nothing to separate");
+    }
+
+    #[test]
     fn a_mix_source_names_both_endpoints_and_records_when_asked() {
         let mix: Source = serde_json::from_value(serde_json::json!({
             "kind": "mix", "micId": "mic|A", "sysId": "sys|B", "record": true, "format": "mp3"
@@ -354,6 +367,18 @@ fn watch_dropped(app: AppHandle, stop: Arc<AtomicBool>, dropped: Arc<AtomicU64>)
     });
 }
 
+/// Whether a session recognises its two capture paths as separate streams.
+///
+/// Only a local pipeline can be fed twice without a second vendor bill, and only when the two
+/// paths are genuinely different endpoints: a USB conference speakerphone is one microphone
+/// hearing the room, so two streams would transcribe the same sentence twice.
+fn local_paths(source: &Source, mode: ExecutionMode) -> bool {
+    match source {
+        Source::Mix { mic_id, sys_id, .. } => mode == ExecutionMode::Local && audio::endpoints_differ(mic_id, sys_id),
+        _ => false,
+    }
+}
+
 #[tauri::command]
 async fn start_stream(
     app: AppHandle,
@@ -429,7 +454,10 @@ async fn start_stream(
     let queue_chunks = if settings.mode == ExecutionMode::Local {
         if matches!(&source, Source::File { .. }) { 32 } else { 256 }
     } else { 64 };
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<i16>>(queue_chunks);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<audio::PathFrame>(queue_chunks);
+    // Decided before the match takes the source apart: two endpoints with local models means
+    // each side gets its own words. Anything else is one stream, and the mix arm says why.
+    let dual = local_paths(&source, settings.mode);
 
     #[cfg(any(target_os = "macos", windows))]
     let live_capture = matches!(&source, Source::Device { .. } | Source::Mix { .. });
@@ -479,8 +507,14 @@ async fn start_stream(
             let recording_name = recording_path.as_ref().and_then(|path| path.file_name())
                 .map(|name| name.to_string_lossy().into_owned());
             let app_recording = app.clone();
-            // Until recognition runs per path, a meeting still hands the model one mixed stream.
-            let capture = audio::start_mix(&mic_id, &sys_id, settings.sample_rate(), audio::Sinks { mixed: Some(tx), paths: None }, state.level.clone(), state.level_mic.clone(), state.level_sys.clone(), dropped.clone(), stop.clone(), settings.speak, state.sides.clone(), recording_path,
+            let same_endpoint = !audio::endpoints_differ(&mic_id, &sys_id);
+            let _ = app.emit(realtime::RAW_EVENT, serde_json::json!({
+                "type": "local.paths",
+                "mode": if dual { "dual" } else { "mixed" },
+                "reason": if dual { None } else if same_endpoint { Some("same-endpoint") } else { None },
+            }));
+            let sinks = if dual { audio::Sinks { mixed: None, paths: Some(tx) } } else { audio::Sinks { mixed: Some(tx), paths: None } };
+            let capture = audio::start_mix(&mic_id, &sys_id, settings.sample_rate(), sinks, state.level.clone(), state.level_mic.clone(), state.level_sys.clone(), dropped.clone(), stop.clone(), settings.speak, state.sides.clone(), recording_path,
                 move |result| {
                     let event = match result {
                         Ok(path) => serde_json::json!({ "status": "saved", "file": path.file_name().unwrap_or_default().to_string_lossy() }),
@@ -571,19 +605,19 @@ async fn start_stream(
         let audio = match listener {
             None => rx,
             Some(spk_tx) => {
-                let (onward_tx, onward_rx) = tokio::sync::mpsc::channel::<Vec<i16>>(64);
+                let (onward_tx, onward_rx) = tokio::sync::mpsc::channel::<audio::PathFrame>(64);
                 let rate = settings.sample_rate();
                 let watching = stop.clone();
                 tauri::async_runtime::spawn(async move {
                     let mut sent: u64 = 0;
                     while let Some(chunk) = rx.recv().await {
                         let start_ms = sent * 1_000 / rate as u64;
-                        sent += chunk.len() as u64;
+                        sent += chunk.samples.len() as u64;
                         // Never hold up the microphone for the sake of a label: a full queue
                         // means the local listener is behind, so this window is skipped.
                         let _ = spk_tx.try_send(speakers::cloud::SpkChunk {
                             start_ms,
-                            samples: chunk.clone(),
+                            samples: chunk.samples.clone(),
                         });
                         if onward_tx.send(chunk).await.is_err() || watching.load(std::sync::atomic::Ordering::Relaxed) {
                             break;

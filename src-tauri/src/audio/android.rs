@@ -7,9 +7,15 @@ use crate::audio::{InputLevel, Pipe};
 struct Capture { pipe: Pipe, stop: Arc<AtomicBool> }
 static CAPTURE: Mutex<Option<Capture>> = Mutex::new(None);
 
-pub(crate) fn start(rate: u32, tx: Sender<Vec<i16>>, level: InputLevel, stop: Arc<AtomicBool>) -> anyhow::Result<()> {
+pub(crate) fn start(
+    rate: u32,
+    side: Option<crate::audio::mix::Side>,
+    tx: Sender<crate::audio::PathFrame>,
+    level: InputLevel,
+    stop: Arc<AtomicBool>,
+) -> anyhow::Result<()> {
     *CAPTURE.lock().map_err(|e| anyhow::anyhow!(e.to_string()))? =
-        Some(Capture { pipe: Pipe::new(48_000, 1, rate, tx, level, Arc::new(AtomicU64::new(0))), stop });
+        Some(Capture { pipe: Pipe::new(48_000, 1, rate, side, tx, level, Arc::new(AtomicU64::new(0))), stop });
     Ok(())
 }
 
@@ -48,10 +54,10 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let level = InputLevel::new();
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-        start(16_000, tx, level.clone(), stop.clone()).unwrap();
+        start(16_000, None, tx, level.clone(), stop.clone()).unwrap();
         assert!(feed(&vec![8192i16; 9600]));
         let chunk = rx.try_recv().unwrap();
-        assert_eq!(chunk.len(), 1600);
+        assert_eq!(chunk.samples.len(), 1600);
         // Level is measured per sent chunk (the audio the service hears), and smoothed:
         // 8192 / 32768 = 0.25, first reading is the smoothed value, not raw.
         assert!(level.rms() > 0.01 && level.rms() < 0.02, "rms was {}", level.rms());

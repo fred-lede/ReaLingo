@@ -164,7 +164,7 @@ pub fn note(app: &AppHandle, kind: &'static str, text: impl Into<String>) {
 pub async fn run(
     app: AppHandle,
     settings: Settings,
-    audio_rx: Receiver<Vec<i16>>,
+    audio_rx: Receiver<crate::audio::PathFrame>,
     stop: Arc<AtomicBool>,
     player: Option<Player>,
 ) {
@@ -219,7 +219,7 @@ fn connect_failure(error: &str) -> String {
 
 async fn connect_and_pump(
     settings: &Settings,
-    mut audio_rx: Receiver<Vec<i16>>,
+    mut audio_rx: Receiver<crate::audio::PathFrame>,
     stop: &Arc<AtomicBool>,
     mut player: Option<Player>,
     connector: Option<tokio_tungstenite::Connector>,
@@ -264,7 +264,7 @@ async fn connect_and_pump(
             loop {
                 let chunk = tokio::select! {
                     _ = stopped(&stop_up) => break,
-                    chunk = audio_rx.recv() => match chunk { Some(chunk) => chunk, None => break },
+                    frame = audio_rx.recv() => match frame { Some(frame) => frame.samples, None => break },
                 };
                 let mut bytes = Vec::with_capacity(chunk.len() * 2);
                 for sample in &chunk { bytes.extend_from_slice(&sample.to_le_bytes()); }
@@ -831,7 +831,7 @@ mod tests {
             socket.send(Message::Text(json!({"type":"session.finished"}).to_string().into())).await.unwrap();
         });
         let (tx, rx) = tokio::sync::mpsc::channel(2);
-        tx.send(vec![8192; 1600]).await.unwrap();
+        tx.send(crate::audio::PathFrame { side: None, samples: vec![8192; 1600] }).await.unwrap();
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
         let out = events.clone();
         tokio::time::timeout(Duration::from_secs(3), connect_and_pump(&network_settings(url.replacen("ws:", "wss:", 1)),
@@ -905,7 +905,7 @@ mod tests {
             socket.send(Message::Text(json!({"type":"session.finished"}).to_string().into())).await.unwrap();
         });
         let (tx, rx) = tokio::sync::mpsc::channel(2);
-        tx.send(vec![8192; 1600]).await.unwrap();
+        tx.send(crate::audio::PathFrame { side: None, samples: vec![8192; 1600] }).await.unwrap();
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
         let out = events.clone();
         let frames = std::sync::Mutex::new(Vec::new());
@@ -986,7 +986,7 @@ mod tests {
             while socket.send(Message::Ping(vec![].into())).await.is_ok() { tokio::time::sleep(Duration::from_millis(50)).await; }
         });
         let (tx, rx) = tokio::sync::mpsc::channel(2);
-        tx.send(vec![0; 1600]).await.unwrap();
+        tx.send(crate::audio::PathFrame { side: None, samples: vec![0; 1600] }).await.unwrap();
         let started = Instant::now();
         tokio::time::timeout(Duration::from_secs(7), connect_and_pump(&network_settings(url), rx, &stop, None, None, |_| {}, |_| {}))
             .await.unwrap().unwrap();
