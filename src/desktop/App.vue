@@ -1281,8 +1281,8 @@ watch([lines, current], async () => {
   opacity: 0.55;
   cursor: default;
 }
-// Which of the two capture paths the line came from. Quieter than the name it stands in for:
-// a fact about the audio, not a handle the user clicks.
+/* Which of the two capture paths the line came from. Quieter than the name it stands in for:
+   a fact about the audio, not a handle the user clicks. */
 .side {
   margin-right: 8px;
   color: var(--ink-3);
