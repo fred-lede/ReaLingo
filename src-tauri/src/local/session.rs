@@ -1,5 +1,6 @@
 use super::{asr::SubtitleSegment, glossary::GlossaryMatcher, AsrEngine, LocalModels, LocalTranslator, speaker::SpeakerEngine};
 use crate::speakers::roster::Roster;
+use crate::audio::mix::{Side, Sides};
 use crate::speakers::segments::SegmentTable;
 use super::backend_status::BackendStatus;
 use crate::{
@@ -331,7 +332,49 @@ pub struct SpeakerCtx {
 
 enum GroupMessage {
     WindowStart,
-    Segment(SubtitleSegment, Vec<(String, String)>, Option<SpeakerLabel>),
+    Segment(SubtitleSegment, Vec<(String, String)>, SegmentTag),
+}
+
+/// What a source line knows about who spoke it: a name and the audio behind it when the
+/// speaker library is on, and the near/far mark always. The two are separate because a
+/// meeting line still says which side it came from when no voice has been registered.
+#[derive(Clone, Default)]
+struct SegmentTag {
+    speaker: Option<String>,
+    segment: Option<u64>,
+    side: Option<String>,
+}
+
+impl SegmentTag {
+    fn of(label: Option<SpeakerLabel>, side: Option<Side>) -> Self {
+        Self {
+            speaker: label.as_ref().map(|label| label.name.clone()),
+            segment: label.map(|label| label.segment_id),
+            side: side.map(crate::audio::mix::side_key).map(str::to_owned),
+        }
+    }
+
+    /// The name from the labelling pass, the side from the capture timeline.
+    fn join(label: Option<SpeakerLabel>, side: Option<String>) -> Self {
+        Self { speaker: label.as_ref().map(|label| label.name.clone()), segment: label.map(|label| label.segment_id), side }
+    }
+}
+
+/// The audio to build a voiceprint from, and the side that supplied it. With no side
+/// timeline - a single-source session - the window is used exactly as it arrived.
+fn label_source(sides: &Sides, start_ms: u64, end_ms: u64, window: &[f32]) -> (Vec<f32>, Option<Side>) {
+    // A single-source session has no timeline at all: the window is what it is.
+    if sides.is_empty() {
+        return (window.to_vec(), None);
+    }
+    let Some(side) = sides.side_of(start_ms, end_ms) else {
+        return (window.to_vec(), None);
+    };
+    let audio = sides
+        .slice(side, start_ms, end_ms)
+        .map(|pcm| crate::speakers::pcm_to_f32(&pcm))
+        .unwrap_or_else(|| window.to_vec());
+    (audio, Some(side))
 }
 
 struct PendingGroup {
@@ -459,6 +502,7 @@ impl LocalSession {
         // and `start_stream` has just cleared it for the new session.
         let app_state = app.state::<crate::AppState>();
         let segments = &app_state.speaker_segments;
+    let sides = &app_state.sides;
 
         std::thread::scope(|scope| {
             let translation_matcher = &matcher;
@@ -497,6 +541,7 @@ impl LocalSession {
                     &group_tx,
                     speaker.as_ref(),
                     segments,
+                    sides,
                 )
             };
             drop(group_tx);
@@ -526,6 +571,7 @@ impl LocalSession {
         group_tx: &Sender<GroupMessage>,
         speaker: Option<&std::sync::Arc<std::sync::Mutex<SpeakerCtx>>>,
         segment_table: &std::sync::Mutex<SegmentTable>,
+        sides: &std::sync::Mutex<Sides>,
     ) -> Result<(), String> {
         let mut segmenter = SpeechSegmenter::default();
         let vad_result = app.path().resolve("resources/ggml-silero-v5.1.2.bin", BaseDirectory::Resource)
@@ -571,6 +617,7 @@ impl LocalSession {
                         audio_rx.len(),
                         speaker,
                         segment_table,
+                        sides,
                     )?;
                     report_asr_backend(app, asr, &mut last_reported);
                 }
@@ -599,6 +646,7 @@ impl LocalSession {
                 audio_rx.len(),
                 speaker,
                 segment_table,
+                sides,
             )?;
             report_asr_backend(app, asr, &mut last_reported);
         }
@@ -633,7 +681,7 @@ impl LocalSession {
                         Self::flush_group(app, translation_tx, &mut pending_group)?;
                     }
                 }
-                Ok(GroupMessage::Segment(part, hints, speaker_label)) => {
+                Ok(GroupMessage::Segment(part, hints, tag)) => {
                     if pending_group.as_ref().is_some_and(|group| group.expired(Instant::now(), pace)) {
                         Self::flush_group(app, translation_tx, &mut pending_group)?;
                     }
@@ -658,8 +706,9 @@ impl LocalSession {
                         id: group.input.clone(),
                         span: Span { start_ms: Some(start_ms as u64), end_ms: Some(end_ms as u64) },
                         done: false,
-                        speaker: speaker_label.as_ref().map(|l| l.name.clone()).unwrap_or_default(),
-                        speaker_segment: speaker_label.as_ref().map(|l| l.segment_id),
+                        speaker: tag.speaker.clone().unwrap_or_default(),
+                        speaker_segment: tag.segment,
+                        side: tag.side.clone(),
                         ..Default::default()
                     });
                     if transcribe_only || group.ready(Instant::now(), pace) {
@@ -720,6 +769,7 @@ impl LocalSession {
         audio_queue_len: usize,
         speaker: Option<&std::sync::Arc<std::sync::Mutex<SpeakerCtx>>>,
         segment_table: &std::sync::Mutex<SegmentTable>,
+        sides: &std::sync::Mutex<Sides>,
     ) -> Result<(), String> {
         group_tx.send(GroupMessage::WindowStart).map_err(|_| "Translation grouping worker stopped".to_string())?;
         let lang = asr_language(settings.source_lang.as_str());
@@ -730,12 +780,23 @@ impl LocalSession {
         // Speaker label: computed after ASR so it only applies to windows
         // that actually produced text. The Mutex is held briefly.
         let window_end_ms = window.offset_ms + (window.samples.len() * 1000 / RATE) as i64;
+        // Which path carried this window, and that path's own audio: a voiceprint is
+        // measured from it rather than from the summed stream, so the threshold keeps the
+        // meaning it has for single-source audio and a far-end voice leaking into the
+        // microphone cannot become a second person in the room.
+        let (voiceprint, side) = label_source(
+            &sides.lock().unwrap(),
+            window.offset_ms as u64,
+            window_end_ms as u64,
+            &window.samples,
+        );
+        let tag = SegmentTag::of(None, side);
         let speaker_label = speaker.map(|shared| {
             // One guard for both: the engine needs it mutably, the library is read
             // through the same borrow, and the two fields never fight over it.
             let mut ctx = shared.lock().unwrap();
             let SpeakerCtx { engine, roster } = &mut *ctx;
-            let name = engine.label(&window.samples, roster);
+            let name = engine.label(&voiceprint, roster);
             // Keep the window's audio under an id so the name on screen can be
             // assigned or cropped later. `now_ms` is this window's own end: the
             // age rule drops late arrivals, and local windows are never late.
@@ -743,7 +804,7 @@ impl LocalSession {
                 &name,
                 window.offset_ms as u64,
                 window_end_ms as u64,
-                window.samples.clone(),
+                voiceprint.clone(),
                 window_end_ms as u64,
             );
             SpeakerLabel { name, segment_id }
@@ -800,7 +861,7 @@ impl LocalSession {
                 start_ms: segment.start_ms,
                 end_ms: segment.end_ms,
                 text: matched.text,
-            }, matched.hints, speaker_label.clone())).map_err(|_| "Translation grouping worker stopped".to_string())?;
+            }, matched.hints, SegmentTag::join(speaker_label.clone(), tag.side.clone()))).map_err(|_| "Translation grouping worker stopped".to_string())?;
         }
         let _ = app.emit(realtime::RAW_EVENT, serde_json::json!({
             "type": "local.asr",
@@ -868,10 +929,52 @@ impl LocalSession {
 
 #[cfg(test)]
 mod tests {
-    use super::{backend_event, initial_backend_events, collapse_repeated_asr_segments, committable, hop_for_queue, trim_repeated_prefix, asr_language, target_is_chinese, PendingGroup, SpeechSegmenter, SubtitleSegment, HOP, RATE};
+    use super::{backend_event, initial_backend_events, collapse_repeated_asr_segments, committable, hop_for_queue, trim_repeated_prefix, asr_language, target_is_chinese, label_source, PendingGroup, SegmentTag, SpeechSegmenter, SubtitleSegment, HOP, RATE};
     use crate::{config::{GlossaryEntry, TranslationPace}, local::glossary::GlossaryMatcher};
     use crate::local::backend_status::BackendStatus;
     use std::time::{Duration, Instant};
+
+    /// A voiceprint has to be measured from the path that carried the voice: the threshold
+    /// was calibrated on single-source audio, and a far-end voice that leaks into the local
+    /// microphone would otherwise be labelled as a second person in the room.
+    #[test]
+    fn the_embedding_comes_from_the_side_that_won_the_window() {
+        use crate::audio::mix::{Side, Sides};
+        let mut sides = Sides::new(10);
+        let (loud, quiet) = (vec![4_000i16; 1_600], vec![20i16; 1_600]);
+        sides.push(0, &loud, &quiet);
+        sides.push(100, &loud, &quiet);
+        let window = vec![0.02f32; 3_200];
+        let (audio, side) = label_source(&sides, 0, 200, &window);
+        assert_eq!(side, Some(Side::Near), "the room path carried the voice");
+        assert_eq!(audio.len(), 3_200, "the window is filled from that path");
+        assert!(
+            (audio[0] - 4_000.0 / 32_768.0).abs() < 1e-6,
+            "the samples are the microphone's own, not the summed stream"
+        );
+    }
+
+    /// Single-source sessions have no side timeline, and must keep behaving exactly as
+    /// they did: the window as it arrived, and no side claimed for it.
+    #[test]
+    fn a_single_source_window_is_labelled_as_it_arrives() {
+        use crate::audio::mix::Sides;
+        let window = vec![0.25f32; 800];
+        let (audio, side) = label_source(&Sides::new(10), 0, 100, &window);
+        assert_eq!(audio, window);
+        assert_eq!(side, None, "one source has no side to point at");
+    }
+
+    /// The near/far mark is its own fact: it is shown whether or not the speaker library
+    /// has a name for the line.
+    #[test]
+    fn a_line_gets_a_side_even_when_speaker_labels_are_off() {
+        use crate::audio::mix::Side;
+        let tag = SegmentTag::of(None, Some(Side::Far));
+        assert_eq!(tag.speaker, None, "no name was claimed");
+        assert_eq!(tag.side.as_deref(), Some("far"), "the mark still travels with the line");
+        assert_eq!(tag.segment, None);
+    }
 
     #[test]
     fn the_asr_engine_is_fed_one_chinese_language() {

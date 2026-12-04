@@ -69,6 +69,11 @@ pub struct Entry {
     /// written. Absent when diarization was off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     speaker: Option<String>,
+    /// Which capture path spoke this line - "near" for the microphone, "far" for the
+    /// machine's own output. Absent unless the session was recording both paths. Written
+    /// after `speaker` so a line saved before it existed re-serialises byte for byte.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    side: Option<String>,
 }
 
 /// What the history panel lists: the session's own meta line plus what it costs.
@@ -368,5 +373,15 @@ mod tests {
         assert_eq!(entry.parts.len(), 2);
         assert_eq!(entry.parts[0].start_ms, 1_000);
         assert_eq!(serde_json::to_string(&entry).unwrap(), json);
+    }
+
+    #[test]
+    fn a_saved_line_remembers_which_side_spoke_and_old_lines_gain_nothing() {
+        let old = r#"{"at":1758153806000,"source":"hello","target":"你好","speaker":"speaker#1"}"#;
+        let parsed: Entry = serde_json::from_str(old).unwrap();
+        assert_eq!(parsed.side, None, "a line written before the mark existed has none");
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), old, "and it is written back unchanged");
+        let new = r#"{"at":1758153806000,"source":"hello","target":"你好","side":"far"}"#;
+        assert_eq!(serde_json::from_str::<Entry>(new).unwrap().side.as_deref(), Some("far"));
     }
 }

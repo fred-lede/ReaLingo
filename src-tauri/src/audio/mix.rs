@@ -133,7 +133,9 @@ impl Mixer {
         }
     }
 
-    /// The gains in use, for the meter and for tests.
+    /// The gains in use. Only the AGC tests look inside the mixer; the session reads level
+    /// off the summed stream instead, which is what the model actually hears.
+    #[cfg(test)]
     pub fn gains(&self) -> (f32, f32) {
         (self.mic.gain, self.sys.gain)
     }

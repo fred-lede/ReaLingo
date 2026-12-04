@@ -71,6 +71,11 @@ pub struct Event {
     /// and that audio lives in the session's segment table under this id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speaker_segment: Option<u64>,
+    /// Which capture path this line's audio came from - "near" for the microphone, "far"
+    /// for the machine's own output. Only a session that records both paths can say, and a
+    /// line then carries it whether or not a speaker name is attached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side: Option<String>,
 }
 
 /// A stretch of the input audio, ms from its start. Either end may be unknown. Flattened

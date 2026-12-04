@@ -147,6 +147,16 @@ test('the backend sends the neutral token, not a Chinese phrase', () => {
   assert.match(rust, /format!\("speaker#\{\}", self\.next_id\)/);
 });
 
+test('the near or far mark is carried through to the stored line', () => {
+  const src = readFileSync(new URL('../src/core/stream.ts', import.meta.url), 'utf8');
+  // Line, Turn and RtEvent each declare it: the mark travels from the backend to the row.
+  assert.equal((src.match(/side\?: "near" \| "far";/g) ?? []).length, 3, 'Line, Turn and RtEvent');
+  // Saved with the line, so a reopened session still says which side spoke.
+  assert.match(src, /\.\.\.\(t\.side \? \{ side: t\.side \} : \{\}\)/);
+  // Renaming a speaker must not move the mark: it is not a name.
+  assert.doesNotMatch(src.split('export function renameSpeakerLines')[1].split('}')[0], /\.side\b/);
+});
+
 test('the live session id is reachable for the history hooks', () => {
   const src = readFileSync(new URL('../src/core/stream.ts', import.meta.url), 'utf8');
   assert.match(src, /export function currentSessionId\(\)/);
