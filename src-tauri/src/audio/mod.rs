@@ -562,8 +562,10 @@ pub fn start_mix(
                 },
             )
             .await;
-            if let Some((_, finish)) = file {
-                on_recording(finish.complete());
+            // One hand has to let go before the other waits: the writer ends when the last
+            // sender is gone, and this thread is holding it.
+            if let Some((tap, finish)) = file.take() {
+                on_recording(crate::recording::close(tap, finish));
             }
             // The two capture threads are stopped by the shared flag like any other session;
             // joining here would only delay the news that the session is over.

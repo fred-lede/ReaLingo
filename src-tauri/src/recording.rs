@@ -67,6 +67,17 @@ impl Finish {
     }
 }
 
+/// Close a recording from the thread that was feeding it.
+///
+/// The writer finishes when its last sender goes, so the tap has to be let go before waiting
+/// for the writer. Waiting the other way round is a deadlock: the writer waits for samples
+/// that the waiting thread will never send, and anything that joins that thread - the 結束
+/// button does - waits with it.
+pub fn close(tap: Tap, finish: Finish) -> Result<PathBuf> {
+    drop(tap);
+    finish.complete()
+}
+
 pub fn start(path: PathBuf, rate: u32, channels: u16) -> Result<(Tap, Finish)> {
     if rate == 0 || channels == 0 {
         return Err(anyhow!("invalid microphone audio format"));
@@ -228,6 +239,24 @@ fn write_wav(mut file: File, rx: mpsc::Receiver<Vec<i16>>, rate: u32, channels: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_meeting_file_closes_on_the_thread_that_was_writing_it() {
+        // The meeting file is fed by the mixer thread and closed by the same thread. Feeding
+        // and closing from two threads never showed the bug.
+        let path = std::env::temp_dir().join(format!(
+            "realingo-recording-close-{}.wav",
+            std::process::id()
+        ));
+        let (mut tap, finish) = start(path.clone(), 16_000, 2).unwrap();
+        tap.feed(&[0.1, -0.1, 0.2, -0.2]);
+        assert_eq!(close(tap, finish).unwrap(), path);
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(&bytes[0..4], b"RIFF");
+        assert_eq!(u16::from_le_bytes(bytes[22..24].try_into().unwrap()), 2);
+        assert!(std::fs::metadata(&path).unwrap().len() > 44, "an empty meeting file");
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn saves_all_interleaved_samples_as_a_valid_wav() {
