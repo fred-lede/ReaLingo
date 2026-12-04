@@ -6,7 +6,7 @@ import { locale, t } from "../core/i18n";
 import { saveAs, type Line } from "../core/stream";
 import { settings } from "../core/store";
 import { convertTarget, convertTranscript } from "../core/convert";
-import { resolveSpeaker } from "../core/speaker-picker";
+import { resolveSpeaker, speakerLabel } from "../core/speaker-picker";
 
 /** Each line keeps the label it was heard with; the session's mapping resolves it. */
 const speakerNames = computed<Record<string, string>>(
@@ -16,7 +16,7 @@ const speakerNames = computed<Record<string, string>>(
 function histSrc(l: { source: string; speaker?: string }): string {
   const text = convertTranscript(l.source, settings.transcriptStyle, locale.value);
   // The same helper the live view uses, so a saved session cannot read differently from a live one.
-  const who = resolveSpeaker(l.speaker, speakerNames.value);
+  const who = speakerLabel(resolveSpeaker(l.speaker, speakerNames.value), t);
   if (!who) return text;
   return `[${who}]  ${text}`;
 }

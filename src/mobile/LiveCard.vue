@@ -4,10 +4,11 @@ import { current, isRunning, session } from "../core/session";
 import { settings } from "../core/store";
 import { locale, t } from "../core/i18n";
 import { convertTarget, convertTranscript } from "../core/convert";
+import { speakerLabel } from "../core/speaker-picker";
 
 function lcSrc(): string {
   const text = convertTranscript(current.source, settings.transcriptStyle, locale.value);
-  return current.speaker ? `[${current.speaker}]  ${text}` : text;
+  return current.speaker ? `[${speakerLabel(current.speaker, t)}]  ${text}` : text;
 }
 
 /** Whether the live sentence has anything on either side of the pair. */

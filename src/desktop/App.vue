@@ -17,6 +17,7 @@ import History from "../shared/History.vue";
 import Speakers from "./components/Speakers.vue";
 import SpeakerPicker from "./components/SpeakerPicker.vue";
 import { closeCrop, cropRequest, requestCrop, setSessionRecording } from "../core/speakers";
+import { speakerLabel } from "../core/speaker-picker";
 import SpeakerPopover from "./components/SpeakerPopover.vue";
 import { locale, t } from "../core/i18n";
 import { convertTarget, convertTranscript, type TranscriptStyle } from "../core/convert";
@@ -914,7 +915,7 @@ watch([lines, current], async () => {
                 :disabled="!l.speakerSegment"
                 :title="spkTitle(l)"
                 @click="openSpk($event, l)"
-              >{{ l.speaker }}</button>{{ srcText(l.source) }}
+              >{{ speakerLabel(l.speaker, t) }}</button>{{ srcText(l.source) }}
             </p>
             <p v-if="l.target" class="tgt">{{ convertTarget(l.target, settings.targetLang) }}</p>
           </article>
@@ -930,7 +931,7 @@ watch([lines, current], async () => {
                 :disabled="!current.speakerSegment"
                 :title="spkTitle(current)"
                 @click="openSpk($event, current)"
-              >{{ current.speaker }}</button>{{ srcText(current.source) }}<span class="stash">{{ convertTranscript(current.sourceStash, settings.transcriptStyle, locale) }}</span>
+              >{{ speakerLabel(current.speaker, t) }}</button>{{ srcText(current.source) }}<span class="stash">{{ convertTranscript(current.sourceStash, settings.transcriptStyle, locale) }}</span>
             </p>
             <p v-if="!transcribingOnly || current.target || current.targetStash" class="tgt">
               {{ convertTarget(current.target, settings.targetLang) }}<span class="stash">{{ convertTarget(current.targetStash, settings.targetLang) }}</span><span class="caret" />

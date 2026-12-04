@@ -13,6 +13,7 @@ import {
 import { initSettings, settings, type SubtitleStyle } from "../core/store";
 import { current, lines } from "../core/stream";
 import { locale, t } from "../core/i18n";
+import { speakerLabel } from "../core/speaker-picker";
 import { convertTarget, convertTranscript, type TranscriptStyle } from "../core/convert";
 
 const style = ref<SubtitleStyle>(settings.sub);
@@ -198,7 +199,7 @@ const src = computed(() => {
   const raw = live.value ? current.source : last.value?.source ?? "";
   const speaker = live.value ? current.speaker : last.value?.speaker ?? "";
   const text = convertTranscript(raw, transcriptStyle.value, uiLocale.value);
-  return speaker ? `[${speaker}]  ${text}` : text;
+  return speaker ? `[${speakerLabel(speaker, t)}]  ${text}` : text;
 });
 const tgt = computed(() => convertTarget(live.value ? current.target : last.value?.target ?? "", targetLang.value));
 const srcStash = computed(() => convertTranscript(live.value ? current.sourceStash : "", transcriptStyle.value, uiLocale.value));

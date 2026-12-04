@@ -81,3 +81,17 @@ export function resolveSpeaker(
   if (!label) return "";
   return saved?.[label] ?? label;
 }
+
+/**
+ * The words for one label in the current interface language. The backend names an unknown voice
+ * `speaker#2` — a token, because the language the user reads in can change after the line was
+ * written — and files from before that carry a phrase instead, so both are recognized. A name
+ * someone chose is left exactly as it is.
+ */
+const ANONYMOUS = /^(?:speaker#|講者|Speaker)\s*(\d+)$/i;
+
+export function speakerLabel(label: string | undefined, tr: (key: "speakerUnregistered") => string): string {
+  if (!label) return "";
+  const anonymous = ANONYMOUS.exec(label);
+  return anonymous ? `${tr("speakerUnregistered")} ${anonymous[1]}` : label;
+}

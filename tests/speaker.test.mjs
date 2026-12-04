@@ -61,3 +61,20 @@ test("Line interface has an optional speaker field", () => {
 test("current reactive has a speaker field", () => {
   assert.match(stream, /current\s*=\s*reactive\(\{[^}]*speaker:\s*""/s);
 });
+
+// The label is a token, so every place that shows one has to put words on it.
+const RENDERED = [
+  "../src/desktop/App.vue",
+  "../src/desktop/Subtitle.vue",
+  "../src/shared/History.vue",
+  "../src/mobile/StreamList.vue",
+  "../src/mobile/LiveCard.vue",
+  "../src/core/stream.ts",
+];
+
+test("every view and the export put the label in the reader's language", () => {
+  for (const file of RENDERED) {
+    const src = readFileSync(new URL(file, import.meta.url), "utf8");
+    assert.match(src, /speakerLabel\(/, `${file} shows a speaker label but never localizes it`);
+  }
+});

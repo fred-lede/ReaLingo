@@ -7,6 +7,7 @@ import { locale, t as msg } from "./i18n";
 import { settings } from "./store";
 import { convertTarget, convertTranscript, ensureTraditional, wantsTraditional } from "./convert";
 import { langName } from "./languages";
+import { speakerLabel } from "./speaker-picker";
 import { emptyLocalDiagnostics, updateLocalDiagnostics } from "./local-diagnostics";
 
 export interface SourcePart {
@@ -552,7 +553,7 @@ function shownLines(line: Line, targetLang = settings.targetLang): string[] {
   const mode = settings.sub?.mode ?? "both";
   // A non-empty speaker label is prepended to the source line only; the translation carries
   // no prefix (the label belongs to the source-language side).
-  const src = line.speaker ? `${line.speaker}：${asShown(line.source)}` : asShown(line.source);
+  const src = line.speaker ? `${speakerLabel(line.speaker, msg)}：${asShown(line.source)}` : asShown(line.source);
   const target = filed(convertTarget(line.target, targetLang));
   if (mode === "target") return target ? [target] : src ? [src] : [];
   if (mode === "source") return src ? [src] : [];

@@ -4,7 +4,7 @@
 //! - **live**: each VAD window is fed to the extractor; when the extractor
 //!   reports it is ready, an embedding is computed and compared against the
 //!   session-local speaker set. A match above the threshold reuses the name;
-//!   otherwise a new anonymous speaker ("講者 N") is allocated.
+//!   otherwise a new anonymous speaker (`speaker#N`) is allocated.
 //! - **offline**: the whole file is run through `OfflineSpeakerDiarization`
 //!   and the resulting segments are aligned to the transcript lines.
 //!
@@ -82,7 +82,7 @@ impl SpeakerEngine {
 
     /// Label one VAD window: the roster's person when their saved voice is
     /// close enough, else the closest voice seen earlier in this session, else
-    /// a fresh anonymous "講者 N".
+    /// a fresh anonymous `speaker#N`.
     ///
     /// `roster` is taken immutably on purpose — the automatic path reads the
     /// named library and must never grow it. Only assigning a segment by hand
@@ -116,7 +116,7 @@ impl SpeakerEngine {
                 running_mean(&self.session_speakers[idx].embedding, &embedding);
             self.session_speakers[idx].name.clone()
         } else {
-            let name = format!("講者 {}", self.next_id);
+            let name = format!("speaker#{}", self.next_id);
             self.next_id += 1;
             self.session_speakers.push(SessionSpeaker {
                 name: name.clone(),

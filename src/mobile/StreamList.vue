@@ -2,14 +2,15 @@
 import { nextTick, ref, watch } from "vue";
 import { settings } from "../core/store";
 import { convertTarget, convertTranscript } from "../core/convert";
+import { speakerLabel } from "../core/speaker-picker";
 
 function mSrc(l: { source: string; speaker?: string }): string {
   const text = convertTranscript(l.source, settings.transcriptStyle, locale.value);
-  return l.speaker ? `[${l.speaker}]  ${text}` : text;
+  return l.speaker ? `[${speakerLabel(l.speaker, t)}]  ${text}` : text;
 }
 function mCurSrc(): string {
   const text = convertTranscript(current.source, settings.transcriptStyle, locale.value);
-  return current.speaker ? `[${current.speaker}]  ${text}` : text;
+  return current.speaker ? `[${speakerLabel(current.speaker, t)}]  ${text}` : text;
 }
 import type { Line } from "../core/stream";
 import { current } from "../core/session";

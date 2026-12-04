@@ -127,6 +127,26 @@ test('history shows the name the session saved, not the anonymous label', () => 
   assert.equal(picker.resolveSpeaker(undefined, saved), '');
 });
 
+test('an anonymous label is read in the interface language', () => {
+  const zh = (k) => (k === 'speakerUnregistered' ? '讲者' : k);
+  const en = (k) => (k === 'speakerUnregistered' ? 'Speaker' : k);
+  // The backend sends a language-neutral token; each UI renders its own words.
+  assert.equal(picker.speakerLabel('speaker#2', zh), '讲者 2');
+  assert.equal(picker.speakerLabel('speaker#2', en), 'Speaker 2');
+  // Files written before the token existed carry the words the backend had then.
+  assert.equal(picker.speakerLabel('講者 3', en), 'Speaker 3');
+  assert.equal(picker.speakerLabel('Speaker 3', zh), '讲者 3');
+  // A person someone named is never rewritten, and no label is no label.
+  assert.equal(picker.speakerLabel('王總', en), '王總');
+  assert.equal(picker.speakerLabel('', en), '');
+  assert.equal(picker.speakerLabel(undefined, en), '');
+});
+
+test('the backend sends the neutral token, not a Chinese phrase', () => {
+  const rust = readFileSync(new URL('../src-tauri/src/local/speaker.rs', import.meta.url), 'utf8');
+  assert.match(rust, /format!\("speaker#\{\}", self\.next_id\)/);
+});
+
 test('the live session id is reachable for the history hooks', () => {
   const src = readFileSync(new URL('../src/core/stream.ts', import.meta.url), 'utf8');
   assert.match(src, /export function currentSessionId\(\)/);
