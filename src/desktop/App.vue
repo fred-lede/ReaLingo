@@ -904,6 +904,7 @@ watch([lines, current], async () => {
                 <button :class="{ on: !settings.sub.grow }" @click="settings.sub.grow = false">{{ t("subTicker") }}</button>
               </div>
             </div>
+            <p class="hint">{{ t("subFitHint") }}</p>
 
             <div class="line">
               <span>{{ t("subMove") }}</span>

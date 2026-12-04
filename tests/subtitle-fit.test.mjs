@@ -1,12 +1,13 @@
 // The overlay plate is a window, so its width is what decides how much of a sentence is
 // visible. It used to be whatever tauri.conf.json said (960) forever, and a long line simply
 // fell off the edges: these pin the new rule — grow to the text, stop at 80% of the display,
-// wrap to two lines at most, and keep the tail when even that is not enough.
+// then do whatever the 長句處理 switch says (grow taller, or one line that keeps its tail) —
+// and keep the plate clear of the Dock.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
-import { WIDTH_CAP, centerShift, plateWidth } from "../src/core/subtitle-fit.ts";
+import { WIDTH_CAP, centerShift, clampBottom, plateWidth } from "../src/core/subtitle-fit.ts";
 
 test("the plate grows to its text but never past 80% of the display", () => {
   assert.equal(WIDTH_CAP, 0.8);
@@ -27,18 +28,44 @@ test("widening keeps the plate centred where the user parked it", () => {
   assert.equal(centerShift(800, 800), 0);
 });
 
-test("the overlay window follows that rule, and caps the text at two lines", () => {
+test("the overlay window follows that rule, and stays clear of the Dock", () => {
   const s = readFileSync(new URL("../src/desktop/Subtitle.vue", import.meta.url), "utf8");
   assert.match(s, /plateWidth\(/, "the window width has to be computed, not fixed");
   assert.match(s, /centerShift\(/, "and the window has to move back to stay centred");
   assert.match(s, /screen\.availWidth/, "the cap is the display the overlay actually sits on");
   assert.match(s, /new LogicalSize\(wantW, wantH\)/);
-  // Two lines of its own size per row — and the newest words are the ones that stay.
-  assert.match(s, /\.bar:not\(\.ticker\) p \{\s*max-height: 2\.8em; overflow: hidden; \}/);
-  assert.match(s, /p\.scrollTop = p\.scrollHeight/);
+  // The height belongs to the 長句處理 switch: 自動加高 wraps and grows, 單行滾動 keeps one line.
+  // The plate must not add a cap of its own on top of that choice.
+  assert.doesNotMatch(s, /max-height: 2\.8em/, "no line cap the user did not ask for");
+  assert.doesNotMatch(s, /p\.scrollTop = p\.scrollHeight/, "a grown plate shows all of its lines");
+  // The bottom edge is pinned, so it has to stop where the Dock begins — both when the plate
+  // sizes itself and when a saved spot is restored, which is what the user sees first.
+  assert.match(s, /currentMonitor\(/, "the display the plate is on, not the primary one");
+  assert.match(s, /workArea/, "its usable area, which is where the Dock is already subtracted");
+  assert.match(s, /bottom - wantH/, "the fitted plate is placed from the clamped bottom");
+  assert.equal((s.match(/clampBottom\(/g) ?? []).length, 3, "once per fit, once per restore path");
   // Measured off the real styles, so letter-spacing and the two row sizes both count.
   assert.match(s, /class="src measure"/);
   assert.match(s, /class="tgt measure"/);
+  // The switch row has to say what the plate now does before it gets here, or the two buttons
+  // look like they decide the width too.
+  const app = readFileSync(new URL("../src/desktop/App.vue", import.meta.url), "utf8");
+  assert.match(app, /t\("subFitHint"\)/);
+  const i18n = readFileSync(new URL("../src/core/i18n.ts", import.meta.url), "utf8");
+  assert.equal((i18n.match(/subFitHint:/g) ?? []).length, 3, "one per language dictionary");
+});
+
+test("a plate that would sit on the Dock is lifted to just above it", () => {
+  // The spot in tauri.conf.json (y 700 + height 220) ends at 920, which is inside the Dock
+  // strip of a 1440×900 laptop whose usable area stops at 836.
+  assert.equal(clampBottom(920, 836), 828);
+  // A plate the user parked higher stays exactly where they put it.
+  assert.equal(clampBottom(600, 836), 600);
+  // A Dock set to hide leaves the usable area at the screen edge, so a low plate is fine.
+  assert.equal(clampBottom(1010, 1080), 1010);
+  // Dragging it down onto the Dock is allowed while dragging, but the plate is not left there
+  // the next time it sizes itself.
+  assert.equal(clampBottom(1200, 836), 828);
 });
 
 test("moving the bar is one click, not an unlock ritual", () => {

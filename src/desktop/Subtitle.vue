@@ -4,6 +4,7 @@ import { emitTo, listen } from "@tauri-apps/api/event";
 import { CheckMenuItem, Menu, MenuItem, PredefinedMenuItem } from "@tauri-apps/api/menu";
 import {
   availableMonitors,
+  currentMonitor,
   getCurrentWindow,
   LogicalPosition,
   LogicalSize,
@@ -14,7 +15,7 @@ import { initSettings, settings, type SubtitleStyle } from "../core/store";
 import { current, lines } from "../core/stream";
 import { locale, t } from "../core/i18n";
 import { speakerLabel } from "../core/speaker-picker";
-import { centerShift, plateWidth } from "../core/subtitle-fit";
+import { centerShift, clampBottom, plateWidth } from "../core/subtitle-fit";
 import { convertTarget, convertTranscript, type TranscriptStyle } from "../core/convert";
 
 const style = ref<SubtitleStyle>(settings.sub);
@@ -76,9 +77,31 @@ function saveRect() {
   }, 600);
 }
 
+/**
+ * The bottom of the usable area of the display the plate is on, in logical pixels: the Dock is
+ * already subtracted here, and a Dock set to hide leaves it at the screen edge.
+ */
+async function workBottomLogical(): Promise<number | null> {
+  const mon = await currentMonitor();
+  if (!mon) return null;
+  return (mon.workArea.position.y + mon.workArea.size.height) / mon.scaleFactor;
+}
+
 async function restoreRect() {
+  const w = getCurrentWindow();
+  const factor = await w.scaleFactor();
   const r = settings.sub.rect;
-  if (!r) return;
+  if (!r) {
+    // Nothing saved, so the spot from tauri.conf.json stands — on a Mac that lands inside the
+    // Dock's strip, and the text fit below only corrects it once there is text to measure.
+    const pos = await w.outerPosition();
+    const size = await w.outerSize();
+    const work = await workBottomLogical();
+    if (work === null) return;
+    const y = Math.round(clampBottom((pos.y + size.height) / factor, work) * factor - size.height);
+    if (y !== pos.y) await w.setPosition(new PhysicalPosition(pos.x, y));
+    return;
+  }
   // The monitor it was parked on may be gone — a docked laptop unplugged, a projector
   // disconnected. Restoring blindly would put the overlay somewhere unreachable.
   const cx = r.x + r.w / 2;
@@ -92,8 +115,11 @@ async function restoreRect() {
       cy < m.position.y + m.size.height
   );
   if (!onScreen) return;
-  const w = getCurrentWindow();
-  await w.setPosition(new PhysicalPosition(r.x, r.y));
+  // A spot saved under the old layout, or dragged down onto the Dock, comes back lifted clear of
+  // it: the plate pins its bottom edge, so nothing else would ever move it back up.
+  const work = await workBottomLogical();
+  const y = work === null ? r.y : Math.round(clampBottom((r.y + r.h) / factor, work) * factor - r.h);
+  await w.setPosition(new PhysicalPosition(r.x, y));
   await w.setSize(new PhysicalSize(r.w, r.h));
 }
 
@@ -102,10 +128,11 @@ const MIN_H = 110;
 
 /**
  * Both window edges follow the text: the height so a sentence never runs off the top, the
- * width so it does not fall off the sides either (`plateWidth` caps it at 80% of the display,
- * and the rows wrap to two lines below that). The bottom edge is pinned and the plate keeps
- * its centre, so fitting never moves the bar out from under the user — though a size they set
- * by dragging is still overridden by the next sentence.
+ * width so it does not fall off the sides either (`plateWidth` caps it at 80% of the display;
+ * past that the text wraps, and whether the plate then grows or stays one line is the user's
+ * 長句處理 choice). The bottom edge is pinned and the plate keeps its centre, so fitting never
+ * moves the bar out from under the user — though a size they set by dragging is still
+ * overridden by the next sentence. A pinned bottom also has to stop at the Dock.
  */
 let fitting = false;
 async function fitPlate() {
@@ -128,12 +155,12 @@ async function fitPlate() {
       Math.max(measureSrc.value?.offsetWidth ?? 0, measureTgt.value?.offsetWidth ?? 0),
       screen.availWidth,
     );
+    const work = await workBottomLogical();
+    const bottom = work === null ? pos.y + size.height : clampBottom(pos.y + size.height, work);
     // Sub-pixel churn would fire a window call on every frame of the live transcript.
-    if (Math.abs(wantH - size.height) < 2 && Math.abs(wantW - size.width) < 2) return;
+    if (Math.abs(wantH - size.height) < 2 && Math.abs(wantW - size.width) < 2 && bottom === pos.y + size.height) return;
     await w.setSize(new LogicalSize(wantW, wantH));
-    await w.setPosition(
-      new LogicalPosition(pos.x + centerShift(size.width, wantW), pos.y + size.height - wantH),
-    );
+    await w.setPosition(new LogicalPosition(pos.x + centerShift(size.width, wantW), bottom - wantH));
   } finally {
     fitting = false;
   }
@@ -153,13 +180,8 @@ watch(() => [style.value.srcSize, style.value.tgtSize, style.value.grow], () => 
  * cannot tell "fits" from "overflows by a little".
  */
 function tail() {
-  barEl.value?.querySelectorAll<HTMLElement>("p").forEach((p) => {
-    if (style.value.grow) {
-      // Capped at two lines, a long sentence still has to show the words being spoken now
-      // rather than its opening, so the ticker's keep-the-tail rule applies vertically too.
-      if (p.scrollHeight > p.clientHeight) p.scrollTop = p.scrollHeight;
-      return;
-    }
+  if (style.value.grow) return;
+  barEl.value?.querySelectorAll("p").forEach((p) => {
     const run = p.querySelector<HTMLElement>(".run");
     const over = !!run && run.offsetWidth > p.clientWidth;
     p.classList.toggle("over", over);
@@ -369,10 +391,6 @@ p { margin: 0; line-height: 1.4; word-break: break-word; pointer-events: none; }
 .bar.ticker p { overflow: hidden; }
 .bar.ticker p.over { text-align: left; }
 .bar.ticker .run { display: inline-block; white-space: nowrap; }
-
-/* Two lines of its own size is the most a row grows to. Past that the plate keeps its tail —
-   the words being spoken now — the same way the ticker drops what was already said. */
-.bar:not(.ticker) p { max-height: 2.8em; overflow: hidden; }
 
 /* Unconfirmed tail — still readable over video, but clearly provisional. */
 .stash { opacity: 0.55; }
