@@ -658,7 +658,7 @@ impl LocalSession {
                         }
                     };
                     #[cfg(not(windows))]
-                    let mut ctx: Option<&mut LlamaContext<'_>> = None;
+                    let mut ctx: Option<LlamaContext<'_>> = None;
                     Self::translate_loop(app, settings, target_language_name, translator, ctx.as_mut().map(|ctx| &mut *ctx), translation_matcher, translation_rx)
                 }))
             };
