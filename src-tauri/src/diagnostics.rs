@@ -1,0 +1,135 @@
+//! The app's own breadcrumbs, for the crashes that never reach the panic hook.
+//!
+//! A native library can die without a Rust panic: ggml aborts on a CUDA error, the audio engine
+//! can lose a device, and the Windows event log only says "the process stopped". None of that
+//! reaches `panic.log`. This keeps the app's own view of where it was - "the translation model
+//! started decoding", "the system audio device disappeared" - in a file next to the settings.
+//!
+//! One line per note, appended. A note that cannot be written is not the user's problem: the app
+//! must not fall over because its log is unwritable.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+/// The file inside the app's data directory.
+pub const FILE: &str = "native.log";
+
+/// Longer than any honest session produces, short enough to open in a text editor.
+const MAX_BYTES: u64 = 512 * 1024;
+
+/// The app's breadcrumbs, written into the app's data directory.
+pub struct Log {
+    dir: PathBuf,
+}
+
+impl Log {
+    pub fn new(dir: PathBuf) -> Self {
+        Log { dir }
+    }
+
+    /// Where the log lives.
+    pub fn path(&self) -> PathBuf {
+        self.dir.join(FILE)
+    }
+
+    /// Append one line. A log that cannot be written must not take the app down.
+    pub fn note(&self, message: &str) {
+        let _ = append(&self.dir, &line(message));
+    }
+}
+
+/// One line: `1796392011234 llm.decode.start n_ctx=2048`
+fn line(message: &str) -> String {
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_millis())
+        .unwrap_or(0);
+    format!("{at} {message}")
+}
+
+/// Appends one line, starting the file over when it grew past its limit.
+///
+/// The line goes out in a single write: a native library writing its own log at the same time
+/// must not end up with half a line of ours in the middle of one of its lines.
+fn append(dir: &Path, line: &str) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(FILE);
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > MAX_BYTES {
+            std::fs::write(&path, "8< --- earlier lines dropped: the log was longer than 512 KB\n")?;
+        }
+    }
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+    file.write_all(format!("{line}\n").as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("realingo-diagnostics-{}-{}", tag, std::process::id()))
+    }
+
+    #[test]
+    fn a_note_names_the_moment_and_the_message() {
+        let line = line("llm.decode.start n_ctx=2048");
+        let at = line.split(' ').next().unwrap();
+        assert_eq!(at.len(), 13, "{line}");
+        assert!(at.parse::<u64>().unwrap() > 1_600_000_000_000, "{line}");
+        assert!(line.contains("llm.decode.start n_ctx=2048"), "{line}");
+        assert!(!line.contains('\n'), "{line}");
+    }
+
+    #[test]
+    fn notes_are_kept_in_order_and_a_missing_directory_is_made() {
+        let d = dir("order");
+        std::fs::remove_dir_all(&d).ok();
+        let log = Log::new(d.clone());
+        log.note("first");
+        log.note("second");
+        let got = std::fs::read_to_string(log.path()).unwrap();
+        let lines: Vec<&str> = got.lines().collect();
+        assert_eq!(lines.len(), 2, "{got}");
+        assert!(lines[0].ends_with("first"), "{got}");
+        assert!(lines[1].ends_with("second"), "{got}");
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    /// A note that fires every poll must not turn the log into a disk problem.
+    #[test]
+    fn an_over_long_log_is_started_again_with_a_note() {
+        let d = dir("rotate");
+        std::fs::remove_dir_all(&d).ok();
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join(FILE), "x".repeat((MAX_BYTES + 10) as usize)).unwrap();
+        let log = Log::new(d.clone());
+        log.note("fresh");
+        let got = std::fs::read_to_string(log.path()).unwrap();
+        assert!(got.starts_with("8< --- earlier lines dropped"), "{got}");
+        assert!(got.lines().last().unwrap().ends_with("fresh"), "{got}");
+        assert!(got.len() < 1024, "{} bytes kept", got.len());
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    /// The app's data directory can be unwritable; the log must not be the reason it dies.
+    #[test]
+    fn a_note_into_a_directory_that_cannot_be_written_does_not_panic() {
+        let d = dir("blocked");
+        std::fs::remove_dir_all(&d).ok();
+        std::fs::create_dir_all(&d).unwrap();
+        let not_a_dir = d.join("a-file");
+        std::fs::write(&not_a_dir, "not a directory").unwrap();
+        let log = Log::new(not_a_dir.clone());
+        log.note("x");
+        assert_eq!(std::fs::read_to_string(&not_a_dir).unwrap(), "not a directory");
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    /// The log only helps if the app compiles it in.
+    #[test]
+    fn the_app_keeps_the_native_log_module() {
+        let app = include_str!("lib.rs");
+        assert!(app.contains("mod diagnostics;"));
+    }
+}

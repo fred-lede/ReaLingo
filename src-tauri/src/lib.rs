@@ -2,6 +2,7 @@ mod atomic;
 mod audio;
 pub mod config;
 pub mod decode;
+mod diagnostics;
 mod history;
 #[cfg(any(target_os = "macos", windows))]
 mod local;
