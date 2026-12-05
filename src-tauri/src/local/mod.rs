@@ -37,6 +37,7 @@ pub struct LocalModels {
 pub struct LocalModelCache {
     paths: Option<(AsrBackend, PathBuf, Option<PathBuf>)>,
     models: Option<LocalModels>,
+    cpu_fallback: Option<String>,
 }
 
 impl LocalModelCache {
@@ -44,25 +45,31 @@ impl LocalModelCache {
     /// of "detecting", so the caller is expected to surface the resulting
     /// statuses (`backend_report`) in the UI while the user is choosing
     /// settings — not while a sentence is in flight.
+    ///
+    /// The returned notice is the one this load produced: a translation model that had
+    /// to leave the GPU behind. Nothing is returned when the models were already loaded.
     pub fn load_for(
         &mut self,
         backend: AsrBackend,
         asr_path: &Path,
         translation_path: Option<&Path>,
-    ) -> Result<(), String> {
+    ) -> Result<Option<String>, String> {
         let paths = (backend, asr_path.to_path_buf(), translation_path.map(Path::to_path_buf));
         if self.paths.as_ref() == Some(&paths) {
-            return Ok(());
+            return Ok(None);
         }
         crate::diagnostics::note(&format!("asr: loading the {backend:?} model from {}", asr_path.display()));
         let mut asr = match backend {
             AsrBackend::Whisper => Box::new(WhisperEngine::load(asr_path)?) as Box<dyn AsrEngine>,
             AsrBackend::SenseVoice => Box::new(SenseVoiceEngine::load(asr_path)?) as Box<dyn AsrEngine>,
         };
+        let mut fallback = None;
         let mut translator = match translation_path {
             Some(path) => {
                 crate::diagnostics::note(&format!("translation: loading the model from {}", path.display()));
-                Some(LocalTranslator::load(path)?)
+                let loaded = LocalTranslator::load(path)?;
+                fallback = loaded.cpu_fallback.clone();
+                Some(loaded.translator)
             }
             None => None,
         };
@@ -74,7 +81,13 @@ impl LocalModelCache {
         }
         self.models = Some(LocalModels { asr, translator });
         self.paths = Some(paths);
-        Ok(())
+        self.cpu_fallback = fallback.clone();
+        Ok(fallback)
+    }
+
+    /// The notice from the last load, if the translation model had to leave the GPU behind.
+    pub fn cpu_fallback(&self) -> Option<&str> {
+        self.cpu_fallback.as_deref()
     }
 
     /// The backends as the last load left them. `None` entries are the
@@ -99,6 +112,7 @@ impl LocalModelCache {
     pub fn clear(&mut self) {
         self.models = None;
         self.paths = None;
+        self.cpu_fallback = None;
     }
 }
 
@@ -118,6 +132,14 @@ mod model_cache_tests {
     fn asking_for_the_models_before_they_are_loaded_is_an_error_not_a_panic() {
         let mut cache = LocalModelCache::default();
         assert_eq!(cache.models_mut().err(), Some("models are not loaded".to_string()));
+    }
+
+    #[test]
+    fn the_cache_keeps_the_last_cpu_fallback_notice() {
+        let mut cache = LocalModelCache::default();
+        assert!(cache.cpu_fallback().is_none(), "nothing was loaded yet");
+        cache.cpu_fallback = Some("Translation model fell back to CPU.".to_string());
+        assert_eq!(cache.cpu_fallback(), Some("Translation model fell back to CPU."));
     }
 }
 
@@ -151,7 +173,7 @@ mod tests {
             crate::configure_metal_backend();
             let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
             let qwen = repo.join("models/translation/Qwen3-4B-Q4_K_M.gguf");
-            let mut translator = LocalTranslator::load(&qwen).unwrap();
+            let mut translator = LocalTranslator::load(&qwen).unwrap().translator;
             translator.translate("Hello, world.", "Traditional Chinese", "", true, &[], &[]).unwrap();
             // A native quit can reach C++ finalizers while a Metal model is still live.
             // Exit directly so this child checks that finalization path, not Rust Drop.

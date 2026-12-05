@@ -327,6 +327,7 @@ async fn load_local_models(app: AppHandle, state: State<'_, AppState>, settings:
     if let Some(message) = session_busy_error(&state) {
         return Err(message);
     }
+    let notifier = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         // The frontend swallows a failed preload, so the reason a local session
         // would not start has to be somewhere the user can read after the fact.
@@ -335,8 +336,11 @@ async fn load_local_models(app: AppHandle, state: State<'_, AppState>, settings:
         crate::diagnostics::note("local models: loading");
         let result = cache.load_for(backend, &asr_path, translation_path.as_deref());
         match &result {
-            Ok(()) => crate::diagnostics::note("local models: ready"),
+            Ok(_) => crate::diagnostics::note("local models: ready"),
             Err(error) => crate::diagnostics::note(&format!("local models: failed: {error}")),
+        }
+        if let Some(notice) = cache.cpu_fallback() {
+            crate::diagnostics::note(&format!("local models: {notice}"));
         }
         if result.is_ok() {
             let (asr, translation) = cache.backend_report();
@@ -354,6 +358,12 @@ async fn load_local_models(app: AppHandle, state: State<'_, AppState>, settings:
     })
     .await
     .map_err(|e| e.to_string())?
+    .map(|notice| {
+        if let Some(notice) = notice {
+            // The model still translates, just slower, so this is a warning and not an error.
+            realtime::note(&notifier, "warn", &notice);
+        }
+    })
 }
 
 #[cfg(any(target_os = "macos", windows))]
@@ -683,12 +693,15 @@ async fn start_stream(
         // changed. Either way the backends are out of "detecting" by the time
         // this returns, so the session's first window is not queued behind a
         // backend that is still settling on the GPU.
-        tauri::async_runtime::spawn_blocking(move || {
+        let notice = tauri::async_runtime::spawn_blocking(move || {
             lock_models_wait(models.as_ref()).load_for(backend, &asr_path, translation_path.as_deref())
         })
         .await
         .map_err(|e| e.to_string())??;
-
+        if let Some(notice) = notice {
+            // The model still translates, just slower, so this is a warning and not an error.
+            realtime::note(&app, "warn", &notice);
+        }
     }
 
     // The credential store wins over whatever the webview sent, so on a machine that has

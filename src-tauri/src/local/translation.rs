@@ -83,6 +83,25 @@ pub struct LocalTranslator {
     backend_status: BackendStatus,
 }
 
+/// The notice the user gets when the translation model could not use the GPU.
+pub const CPU_FALLBACK_NOTICE: &str = "Translation model fell back to CPU.";
+
+/// Whether a failed GPU attempt is worth a CPU retry.
+///
+/// Two things can go wrong on the GPU: the model does not load at all, or it loads and then
+/// cannot decode its first prompt. The second one is the dangerous one, because it happens
+/// inside the native library, where the only thing Rust gets to see is an error.
+fn needs_cpu_fallback(gpu_load_failed: bool, gpu_warmup_failed: bool) -> bool {
+    gpu_load_failed || gpu_warmup_failed
+}
+
+/// A translator that was loaded, and whether the load had to leave the GPU behind.
+pub struct LoadedTranslator {
+    pub translator: LocalTranslator,
+    /// Set when the GPU backend was refused, so the caller can tell the user.
+    pub cpu_fallback: Option<String>,
+}
+
 /// The index the sampler reads for the last token of a batch. An empty batch
 /// would underflow to `usize::MAX` in a release build, and that index goes
 /// straight into the C sampler as an out-of-bounds read.
@@ -121,7 +140,7 @@ impl LocalTranslator {
         Ok(())
     }
 
-    pub fn load(path: &Path) -> Result<Self, String> {
+    pub fn load(path: &Path) -> Result<LoadedTranslator, String> {
         if !path.is_file() {
             return Err(format!(
                 "Translation GGUF file not found: {}",
@@ -132,16 +151,50 @@ impl LocalTranslator {
         let backend = backend.as_ref().map_err(Clone::clone)?;
         let gpu_params = LlamaModelParams::default().with_n_gpu_layers(1000);
         let (gpu_result, gpu_evidence) = capture_llama(|| LlamaModel::load_from_file(backend, path, &gpu_params));
+        // A model that loads but cannot decode dies inside the native library, where the only
+        // thing Rust sees is an error. The CPU can still translate, so Windows retries there;
+        // macOS keeps today's behaviour, where a warm-up failure is a load failure.
+        let retry_warmup_failure = needs_cpu_fallback(false, true) && cfg!(windows);
         let (model, candidate_backend) = match gpu_result {
             Ok(model) => {
                 let lines: Vec<_> = gpu_evidence.iter().map(String::as_str).collect();
                 (model, classify_llama(&lines, false))
             }
             Err(_) => {
-                let (cpu_result, _) = capture_llama(|| LlamaModel::load_from_file(backend, path, &cpu_model_params()));
-                (cpu_result.map_err(|e| format!("Could not load translation GGUF {}: {e}", path.display()))?, BackendStatus::Cpu)
+                // The GPU would not take the model at all. The CPU still can.
+                let translator = Self::load_on_cpu(path, backend).map_err(|cpu_error| {
+                    format!("Could not load translation GGUF {}: {cpu_error}", path.display())
+                })?;
+                return Ok(LoadedTranslator {
+                    translator,
+                    cpu_fallback: Some(CPU_FALLBACK_NOTICE.to_string()),
+                });
             }
         };
+        let mut translator = Self::from_model(model, backend, candidate_backend)?;
+        match translator.ready() {
+            Ok(()) => Ok(LoadedTranslator { translator, cpu_fallback: None }),
+            Err(gpu_error) if retry_warmup_failure => {
+                let translator = Self::load_on_cpu(path, backend).map_err(|cpu_error| {
+                    format!(
+                        "Translation model failed on the GPU ({gpu_error}) and on the CPU ({cpu_error})"
+                    )
+                })?;
+                Ok(LoadedTranslator {
+                    translator,
+                    cpu_fallback: Some(CPU_FALLBACK_NOTICE.to_string()),
+                })
+            }
+            Err(gpu_error) => Err(gpu_error),
+        }
+    }
+
+    /// The parts of a translator that come from the model file itself.
+    fn from_model(
+        model: LlamaModel,
+        backend: &'static LlamaBackend,
+        candidate_backend: BackendStatus,
+    ) -> Result<Self, String> {
         let template = model
             .chat_template(None)
             .map_err(|e| format!("GGUF model has no usable embedded chat template: {e}"))?;
@@ -149,14 +202,21 @@ impl LocalTranslator {
             .to_str()
             .map(|template| template.contains("enable_thinking"))
             .unwrap_or(false);
-        let mut translator = Self {
+        Ok(Self {
             model,
             template,
             qwen3,
             backend,
             candidate_backend,
             backend_status: BackendStatus::Detecting,
-        };
+        })
+    }
+
+    /// The model without the GPU, warmed up so the backend is known before the first job.
+    fn load_on_cpu(path: &Path, backend: &'static LlamaBackend) -> Result<LocalTranslator, String> {
+        let (cpu_result, _) = capture_llama(|| LlamaModel::load_from_file(backend, path, &cpu_model_params()));
+        let model = cpu_result.map_err(|e| e.to_string())?;
+        let mut translator = Self::from_model(model, backend, BackendStatus::Cpu)?;
         translator.ready()?;
         Ok(translator)
     }
@@ -395,8 +455,29 @@ fn translate_with_fallback(
 mod tests {
     use super::{
         all_terms, cpu_model_params, judge_translation, last_token_index, looks_like_context_leak,
-        strip_terminology_echo, translate_with_fallback, translation_user_text, TranslationOutcome,
+        needs_cpu_fallback, strip_terminology_echo, translate_with_fallback, translation_user_text,
+        TranslationOutcome, CPU_FALLBACK_NOTICE,
     };
+
+    #[test]
+    fn a_cpu_fallback_is_announced_once() {
+        assert_eq!(CPU_FALLBACK_NOTICE, "Translation model fell back to CPU.");
+    }
+
+    #[test]
+    fn the_cpu_is_used_when_the_gpu_load_failed() {
+        assert!(needs_cpu_fallback(true, false));
+    }
+
+    #[test]
+    fn the_cpu_is_used_when_the_gpu_loaded_but_the_first_decode_failed() {
+        assert!(needs_cpu_fallback(false, true));
+    }
+
+    #[test]
+    fn the_gpu_is_kept_when_nothing_failed() {
+        assert!(!needs_cpu_fallback(false, false));
+    }
 
     #[test]
     fn the_last_token_index_of_an_empty_batch_is_zero() {
