@@ -171,7 +171,7 @@ unsafe fn capture(pipe: &mut Pipe, stop: &AtomicBool, ready: &Sender<Result<(), 
 mod tests {
     use crate::audio;
     use crate::player::Player;
-    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -180,14 +180,25 @@ mod tests {
         let id = audio::default_device_id(true).expect("no default output");
         let (tx, mut rx) = tokio::sync::mpsc::channel(64);
         let stop = Arc::new(AtomicBool::new(false));
-        audio::start(&id, 16_000, tx, Arc::new(AtomicU32::new(0)), Arc::new(AtomicU64::new(0)), stop.clone(), exclude_self, None, |_| {}).unwrap();
+        audio::start(
+            &id,
+            16_000,
+            tx,
+            audio::InputLevel::new(),
+            Arc::new(AtomicU64::new(0)),
+            stop.clone(),
+            exclude_self,
+            None,
+            |_| {},
+        )
+        .unwrap();
         std::thread::sleep(Duration::from_secs(1));
         stop.store(true, Ordering::Relaxed);
         // Let the capture thread wind down: teardown is where a bad free would surface.
         std::thread::sleep(Duration::from_millis(500));
         let mut peak = 0;
         while let Ok(chunk) = rx.try_recv() {
-            peak = chunk.iter().fold(peak, |m: i16, s| m.max(s.saturating_abs()));
+            peak = chunk.samples.iter().fold(peak, |m: i16, s| m.max(s.saturating_abs()));
         }
         peak
     }

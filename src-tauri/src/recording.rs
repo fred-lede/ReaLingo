@@ -260,10 +260,13 @@ mod tests {
 
     #[test]
     fn saves_all_interleaved_samples_as_a_valid_wav() {
+        // The test thread is named after the test, and a test name holds colons. Windows has no
+        // colon in a file name, so the name has to be flattened before it becomes a path.
+        let name = std::thread::current().name().unwrap_or("wav").replace(':', "_");
         let path = std::env::temp_dir().join(format!(
             "realingo-recording-test-{}-{}.wav",
             std::process::id(),
-            std::thread::current().name().unwrap_or("wav")
+            name
         ));
         let (mut tap, finish) = start(path.clone(), 48_000, 2).unwrap();
         tap.feed(&[0.0, 1.0, -1.0, 0.5]);
