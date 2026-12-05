@@ -21,7 +21,7 @@ use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::Win32::System::Variant::VT_BLOB;
 
-use crate::audio::Pipe;
+use crate::audio::{CaptureErrorHandler, Pipe};
 use crate::recording;
 
 /// What we ask the engine to convert to (`AUTOCONVERTPCM`); the pipe takes it from there.
@@ -29,7 +29,7 @@ pub const RATE: u32 = 48_000;
 pub const CHANNELS: u16 = 2;
 
 /// Returns once capture is running, plus the worker to join after stopping.
-pub fn start(mut pipe: Pipe, stop: Arc<AtomicBool>, recording_path: Option<PathBuf>, on_recording: impl FnOnce(Result<PathBuf>) + Send + 'static) -> Result<std::thread::JoinHandle<()>> {
+pub fn start(mut pipe: Pipe, stop: Arc<AtomicBool>, recording_path: Option<PathBuf>, on_error: CaptureErrorHandler, on_recording: impl FnOnce(Result<PathBuf>) + Send + 'static) -> Result<std::thread::JoinHandle<()>> {
     let (mut recording, finish) = if let Some(path) = recording_path {
         let (tap, finish) = recording::start(path, RATE, CHANNELS)?;
         (Some(tap), Some(finish))
@@ -37,7 +37,7 @@ pub fn start(mut pipe: Pipe, stop: Arc<AtomicBool>, recording_path: Option<PathB
     let (ready_tx, ready_rx) = channel::<Result<(), String>>();
     let stop_on_failure = stop.clone();
     let handle = std::thread::spawn(move || {
-        let result = unsafe { capture(&mut pipe, &stop, &ready_tx, recording.as_mut()) };
+        let result = unsafe { capture(&mut pipe, &stop, &ready_tx, recording.as_mut(), &on_error) };
         drop(recording);
         if let Some(finish) = finish {
             match &result {
@@ -73,7 +73,7 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for Done_Impl {
 }
 impl IAgileObject_Impl for Done_Impl {}
 
-unsafe fn capture(pipe: &mut Pipe, stop: &AtomicBool, ready: &Sender<Result<(), String>>, mut recording: Option<&mut recording::Tap>) -> Result<()> {
+unsafe fn capture(pipe: &mut Pipe, stop: &AtomicBool, ready: &Sender<Result<(), String>>, mut recording: Option<&mut recording::Tap>, on_error: &CaptureErrorHandler) -> Result<()> {
     CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
 
     let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
@@ -140,6 +140,25 @@ unsafe fn capture(pipe: &mut Pipe, stop: &AtomicBool, ready: &Sender<Result<(), 
     client.Start()?;
     let _ = ready.send(Ok(()));
 
+    // The startup handshake is over: the channel that carries it has no reader left, so an error
+    // from here on would vanish. The user has to be told that the capture died.
+    if let Err(error) = capture_loop(&reader, event, pipe, stop, recording.as_deref_mut()) {
+        on_error((pipe.side, format!("System audio capture failed: {error}")));
+    }
+    let _ = client.Stop();
+    let _ = CloseHandle(event);
+    Ok(())
+}
+
+/// Reads packets until the stop flag is set. Every error ends the capture, so the caller can
+/// report it instead of letting the path go quiet.
+unsafe fn capture_loop(
+    reader: &IAudioCaptureClient,
+    event: windows::Win32::Foundation::HANDLE,
+    pipe: &mut Pipe,
+    stop: &AtomicBool,
+    mut recording: Option<&mut recording::Tap>,
+) -> Result<()> {
     let mut frames_f32 = Vec::new();
     while !stop.load(Ordering::Relaxed) {
         // A timeout, not INFINITE: nothing playing means no packets, and stop must still land.
@@ -162,8 +181,6 @@ unsafe fn capture(pipe: &mut Pipe, stop: &AtomicBool, ready: &Sender<Result<(), 
             pipe.feed(&frames_f32);
         }
     }
-    let _ = client.Stop();
-    let _ = CloseHandle(event);
     Ok(())
 }
 
@@ -189,6 +206,7 @@ mod tests {
             stop.clone(),
             exclude_self,
             None,
+            Arc::new(|_| {}),
             |_| {},
         )
         .unwrap();

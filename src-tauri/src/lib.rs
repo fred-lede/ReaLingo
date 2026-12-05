@@ -405,6 +405,29 @@ fn held<T>(cell: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     cell.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// A dead microphone ends the session: there is nothing left to transcribe. A dead system path
+/// only means the other side of the call went quiet, so the session keeps going with a warning.
+fn capture_error_note(side: Option<audio::mix::Side>) -> &'static str {
+    match side {
+        Some(audio::mix::Side::Near) => "error",
+        _ => "warn",
+    }
+}
+
+#[cfg(test)]
+mod capture_error_tests {
+    use super::capture_error_note;
+
+    /// A dead microphone ends the session: there is nothing left to transcribe. A dead system
+    /// path only means the other side of the call went quiet, so the session keeps going.
+    #[test]
+    fn a_dead_microphone_is_an_error_and_a_dead_system_path_is_a_warning() {
+        assert_eq!(capture_error_note(Some(crate::audio::mix::Side::Near)), "error");
+        assert_eq!(capture_error_note(Some(crate::audio::mix::Side::Far)), "warn");
+        assert_eq!(capture_error_note(None), "warn");
+    }
+}
+
 #[cfg(test)]
 mod state_lock_tests {
     use super::held;
@@ -523,8 +546,12 @@ async fn start_stream(
             let recording_name = recording_path.as_ref().and_then(|path| path.file_name())
                 .map(|name| name.to_string_lossy().into_owned());
             let app_recording = app.clone();
+            let app_error = app.clone();
+            let on_error: audio::CaptureErrorHandler = std::sync::Arc::new(move |(side, message): audio::CaptureError| {
+                realtime::note(&app_error, capture_error_note(side), message);
+            });
             // Only needed when we make sound ourselves; otherwise the plain loopback path.
-            let capture = audio::start(&id, settings.sample_rate(), tx, state.level.clone(), dropped.clone(), stop.clone(), settings.speak, recording_path,
+            let capture = audio::start(&id, settings.sample_rate(), tx, state.level.clone(), dropped.clone(), stop.clone(), settings.speak, recording_path, on_error,
                 move |result| {
                     let event = match result {
                         Ok(path) => serde_json::json!({ "status": "saved", "file": path.file_name().unwrap_or_default().to_string_lossy() }),
@@ -563,7 +590,11 @@ async fn start_stream(
                 "reason": if dual { None } else if same_endpoint { Some("same-endpoint") } else { None },
             }));
             let sinks = if dual { audio::Sinks { mixed: None, paths: Some(tx) } } else { audio::Sinks { mixed: Some(tx), paths: None } };
-            let capture = audio::start_mix(&mic_id, &sys_id, settings.sample_rate(), sinks, state.level.clone(), state.level_mic.clone(), state.level_sys.clone(), dropped.clone(), stop.clone(), settings.speak, state.sides.clone(), recording_path,
+            let app_error = app.clone();
+            let on_error: audio::CaptureErrorHandler = std::sync::Arc::new(move |(side, message): audio::CaptureError| {
+                realtime::note(&app_error, capture_error_note(side), message);
+            });
+            let capture = audio::start_mix(&mic_id, &sys_id, settings.sample_rate(), sinks, state.level.clone(), state.level_mic.clone(), state.level_sys.clone(), dropped.clone(), stop.clone(), settings.speak, state.sides.clone(), recording_path, on_error,
                 move |result| {
                     let event = match result {
                         Ok(path) => serde_json::json!({ "status": "saved", "file": path.file_name().unwrap_or_default().to_string_lossy() }),

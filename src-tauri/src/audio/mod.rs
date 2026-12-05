@@ -55,6 +55,13 @@ pub struct DeviceInfo {
 const MIC: &str = "mic";
 const SYS: &str = "sys";
 
+/// A capture that died: which side it was (`None` when that is not known) and what happened.
+pub type CaptureError = (Option<mix::Side>, String);
+
+/// The handler a capture calls when it dies. It is an `Arc` because the cpal error callback and
+/// the capture loop each keep one, and both have to reach the same place.
+pub type CaptureErrorHandler = std::sync::Arc<dyn Fn(CaptureError) + Send + Sync + 'static>;
+
 /// Whether this machine can capture what the speakers are playing. See the module docs.
 ///
 /// A function, not a constant, because on Linux the answer is a runtime one: it depends on
@@ -198,6 +205,7 @@ pub fn start(
     stop: Arc<AtomicBool>,
     exclude_self: bool,
     recording_path: Option<PathBuf>,
+    on_error: CaptureErrorHandler,
     on_recording: impl FnOnce(Result<PathBuf>) + Send + 'static,
 ) -> Result<Option<std::thread::JoinHandle<()>>> {
     // The label comes from the endpoint the frontend picked, taken before any rewriting below:
@@ -207,7 +215,7 @@ pub fn start(
 
     #[cfg(target_os = "android")]
     {
-        let _ = (dropped, recording_path, on_recording);
+        let _ = (dropped, recording_path, on_error, on_recording);
         return android::start(rate, side, tx, level, stop).map(|_| None);
     }
     // Linux system audio never reaches cpal — it is a `parec` pipe, which owns its own
@@ -215,7 +223,7 @@ pub fn start(
     #[cfg(all(target_os = "linux", not(target_os = "android")))]
     if let Some(source) = id.strip_prefix(SYS).and_then(|r| r.strip_prefix(SEP)) {
         let _ = dropped;
-        let _ = (recording_path, on_recording);
+        let _ = (recording_path, on_error, on_recording);
         pulse::start(source, rate, side, tx, level, stop)?;
         return Ok(None);
     }
@@ -223,7 +231,7 @@ pub fn start(
     #[cfg(windows)]
     if exclude_self && is_default_output(id) {
         let pipe = Pipe::new(wasapi::RATE, wasapi::CHANNELS as usize, rate, side, tx, level, dropped);
-        return wasapi::start(pipe, stop, recording_path, on_recording).map(Some);
+        return wasapi::start(pipe, stop, recording_path, on_error, on_recording).map(Some);
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     let _ = exclude_self;
@@ -250,7 +258,7 @@ pub fn start(
                 return;
             }
         };
-        let (stream, finish) = match build(&id, rate, side, tx, level, dropped, recording_path) {
+        let (stream, finish) = match build(&id, rate, side, tx, level, dropped, recording_path, on_error.clone()) {
             Ok(s) => s,
             Err(e) => {
                 let _ = ready_tx.send(Err(e.to_string()));
@@ -290,7 +298,7 @@ fn is_default_output(id: &str) -> bool {
         .is_some_and(|d| d.to_string() == target)
 }
 
-fn build(id: &str, rate: u32, side: Option<mix::Side>, tx: Sender<PathFrame>, level: InputLevel, dropped: Arc<AtomicU64>, recording_path: Option<PathBuf>) -> Result<(cpal::Stream, Option<crate::recording::Finish>)> {
+fn build(id: &str, rate: u32, side: Option<mix::Side>, tx: Sender<PathFrame>, level: InputLevel, dropped: Arc<AtomicU64>, recording_path: Option<PathBuf>, on_error: CaptureErrorHandler) -> Result<(cpal::Stream, Option<crate::recording::Finish>)> {
     let (device, supported) = find(id)?;
     let sample_format = supported.sample_format();
     let channels = supported.channels() as usize;
@@ -308,11 +316,11 @@ fn build(id: &str, rate: u32, side: Option<mix::Side>, tx: Sender<PathFrame>, le
     };
 
     let stream = match sample_format {
-        SampleFormat::F32 => typed::<f32>(&device, &config, sink),
-        SampleFormat::I16 => typed::<i16>(&device, &config, sink),
-        SampleFormat::U16 => typed::<u16>(&device, &config, sink),
-        SampleFormat::I32 => typed::<i32>(&device, &config, sink),
-        SampleFormat::I8 => typed::<i8>(&device, &config, sink),
+        SampleFormat::F32 => typed::<f32>(&device, &config, sink, side, on_error.clone()),
+        SampleFormat::I16 => typed::<i16>(&device, &config, sink, side, on_error.clone()),
+        SampleFormat::U16 => typed::<u16>(&device, &config, sink, side, on_error.clone()),
+        SampleFormat::I32 => typed::<i32>(&device, &config, sink, side, on_error.clone()),
+        SampleFormat::I8 => typed::<i8>(&device, &config, sink, side, on_error.clone()),
         other => Err(anyhow!("unsupported sample format: {other}")),
     };
     match stream {
@@ -328,6 +336,8 @@ fn typed<T>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
     mut sink: impl FnMut(&[f32]) + Send + 'static,
+    side: Option<mix::Side>,
+    on_error: CaptureErrorHandler,
 ) -> Result<cpal::Stream>
 where
     T: SizedSample + Send + 'static,
@@ -341,7 +351,9 @@ where
             scratch.extend(data.iter().map(|&s| f32::from_sample(s)));
             sink(&scratch);
         },
-        |e| eprintln!("[audio] stream error: {e}"),
+        // A dead input stream used to be printed to stderr, which a windowed app never shows:
+        // the capture was simply gone and the session said nothing about it.
+        move |e| on_error((side, format!("Audio stream error: {e}"))),
         None,
     )?;
     Ok(stream)
@@ -552,6 +564,7 @@ pub fn start_mix(
     exclude_self: bool,
     sides: Arc<std::sync::Mutex<mix::Sides>>,
     recording_path: Option<PathBuf>,
+    on_error: CaptureErrorHandler,
     on_recording: impl FnOnce(Result<PathBuf>) + Send + 'static,
 ) -> Result<Option<std::thread::JoinHandle<()>>> {
     let (mic_tx, mut mic_rx) = tokio::sync::mpsc::channel::<PathFrame>(32);
@@ -565,6 +578,7 @@ pub fn start_mix(
         stop.clone(),
         false,
         None,
+        on_error.clone(),
         |_| {},
     ) {
         Ok(path) => path,
@@ -582,6 +596,7 @@ pub fn start_mix(
         stop.clone(),
         exclude_self,
         None,
+        on_error.clone(),
         |_| {},
     ) {
         Ok(path) => path,
@@ -1036,7 +1051,7 @@ pub async fn probe(id: String) -> Result<usize> {
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
     let worker_stop = stop.clone();
     let started = tauri::async_runtime::spawn_blocking(move ||
-        start(&id, 16_000, tx, InputLevel::new(), Arc::new(AtomicU64::new(0)), worker_stop, false, None, |_| {})
+        start(&id, 16_000, tx, InputLevel::new(), Arc::new(AtomicU64::new(0)), worker_stop, false, None, Arc::new(|_| {}), |_| {})
     ).await;
     let _handle = match started {
         Ok(Ok(handle)) => handle,
