@@ -264,25 +264,66 @@ pub fn start(
                 return;
             }
         };
-        let (stream, finish) = match build(&id, rate, side, tx, level, dropped, recording_path, on_error.clone()) {
-            Ok(s) => s,
-            Err(e) => {
-                let _ = ready_tx.send(Err(e.to_string()));
+
+        let failure = StreamFailure::new();
+        let mut capture = Capture::new(rate, side, tx, level, dropped, recording_path);
+        let mut current_id = id.clone();
+        let mut stream = match capture.open(&current_id, &failure).and_then(play) {
+            Ok(stream) => stream,
+            Err(error) => {
+                let _ = ready_tx.send(Err(error.to_string()));
                 return;
             }
         };
-        if let Err(e) = stream.play() {
-            drop(stream);
-            if let Some(finish) = finish { finish.abort(); }
-            let _ = ready_tx.send(Err(e.to_string()));
-            return;
-        }
         let _ = ready_tx.send(Ok(()));
-        while !stop.load(Ordering::Relaxed) {
-            std::thread::sleep(Duration::from_millis(60));
+
+        let mut attempt = 0usize;
+        let mut on_recording = Some(on_recording);
+        loop {
+            while !stop.load(Ordering::Relaxed) && !failure.died() {
+                std::thread::sleep(Duration::from_millis(60));
+            }
+            if stop.load(Ordering::Relaxed) { break; }
+            // The stream died. On Windows the system path can follow the default output that
+            // exists now; a microphone that was unplugged is simply gone.
+            let message = failure.take().unwrap_or_else(|| "The audio device stopped".to_string());
+            #[cfg(windows)]
+            let next = next_device_after_loss(&current_id, default_output_id().as_deref());
+            #[cfg(not(windows))]
+            let next: Option<String> = None;
+            let Some(next_id) = next else {
+                on_error((side, message));
+                break;
+            };
+            // The recording was written with the first device's format, and another device can
+            // have another one, so the recording ends here.
+            if let Some(result) = capture.close_recording() {
+                crate::diagnostics::note("capture.recording closed because the device changed");
+                if let Some(report) = on_recording.take() { report(result); }
+            }
+            let mut rebuilt = None;
+            while attempt < reconnect_delays().len() {
+                let delay = reconnect_delays()[attempt];
+                attempt += 1;
+                if wait_or_stop(delay, &stop) { break; }
+                failure.reset();
+                match capture.open(&next_id, &failure).and_then(play) {
+                    Ok(new_stream) => { rebuilt = Some(new_stream); break; }
+                    Err(error) => { failure.report(error.to_string()); }
+                }
+            }
+            let Some(new_stream) = rebuilt else {
+                on_error((side, "The system audio device disappeared and no new default output could be captured".to_string()));
+                break;
+            };
+            stream = new_stream;
+            current_id = next_id;
+            crate::diagnostics::note(&format!("capture.reconnected attempt={attempt}"));
         }
         drop(stream);
-        if let Some(finish) = finish { on_recording(finish.complete()); }
+        if let Some(finish) = capture.finish.take() {
+            if let Some(report) = on_recording.take() { report(finish.complete()); }
+        }
     });
 
     ready_rx
@@ -290,6 +331,191 @@ pub fn start(
         .map_err(|_| anyhow!("audio device did not start within 10s"))?
         .map_err(|e| anyhow!(e))?;
     Ok(Some(handle))
+}
+
+/// Starts a stream that is already built.
+fn play(stream: cpal::Stream) -> Result<cpal::Stream> {
+    stream.play()?;
+    Ok(stream)
+}
+
+/// How the capture thread hears that its stream died. The callback cannot report the error
+/// itself: the stream may be rebuilt, and a device that came back is not an error the user
+/// has to see.
+#[derive(Clone)]
+struct StreamFailure {
+    died: Arc<AtomicBool>,
+    message: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl StreamFailure {
+    fn new() -> Self {
+        Self {
+            died: Arc::new(AtomicBool::new(false)),
+            message: Arc::new(std::sync::Mutex::new(None)),
+        }
+    }
+
+    fn report(&self, message: String) {
+        if let Ok(mut guard) = self.message.lock() { *guard = Some(message); }
+        self.died.store(true, Ordering::Relaxed);
+    }
+
+    fn died(&self) -> bool {
+        self.died.load(Ordering::Relaxed)
+    }
+
+    fn reset(&self) {
+        self.died.store(false, Ordering::Relaxed);
+        if let Ok(mut guard) = self.message.lock() { *guard = None; }
+    }
+
+    fn take(&self) -> Option<String> {
+        self.message.lock().ok().and_then(|mut guard| guard.take())
+    }
+}
+
+/// What a capture keeps while its stream may be rebuilt: the sender has to outlive a rebuild
+/// (when the old pipe goes, the session reads that as "the path ended"), and the recording
+/// belongs to the device that started it.
+struct Capture {
+    /// Kept alive for the whole capture: the pipe that carries the audio is rebuilt with the
+    /// stream, and its sender going away would end the path in the session.
+    _tx: Sender<PathFrame>,
+    rate: u32,
+    side: Option<mix::Side>,
+    level: InputLevel,
+    dropped: Arc<AtomicU64>,
+    recording_path: Option<PathBuf>,
+    /// The recording writer, until the capture ends or the device changes.
+    finish: Option<crate::recording::Finish>,
+    /// The tap the audio callback writes into. It is taken out when the recording is closed.
+    tap: Arc<std::sync::Mutex<Option<crate::recording::Tap>>>,
+    /// Set once the recording is closed, so a rebuilt stream does not start a second one.
+    recording_done: bool,
+}
+
+impl Capture {
+    fn new(
+        rate: u32,
+        side: Option<mix::Side>,
+        tx: Sender<PathFrame>,
+        level: InputLevel,
+        dropped: Arc<AtomicU64>,
+        recording_path: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            _tx: tx,
+            rate,
+            side,
+            level,
+            dropped,
+            recording_path,
+            finish: None,
+            tap: Arc::new(std::sync::Mutex::new(None)),
+            recording_done: false,
+        }
+    }
+
+    /// Opens a stream on the device. The pipe is built for this device's format, so a device
+    /// with another format gets its own pipe; the sender stays the same, so the session keeps
+    /// hearing this path.
+    fn open(&mut self, id: &str, failure: &StreamFailure) -> Result<cpal::Stream> {
+        let (device, supported) = find(id)?;
+        let sample_format = supported.sample_format();
+        let channels = supported.channels() as usize;
+        let in_rate = supported.sample_rate();
+        let config: cpal::StreamConfig = supported.into();
+
+        let mut pipe = Pipe::new(
+            in_rate,
+            channels,
+            self.rate,
+            self.side,
+            self._tx.clone(),
+            self.level.clone(),
+            self.dropped.clone(),
+        );
+        if self.finish.is_none() && !self.recording_done {
+            if let Some(path) = self.recording_path.clone() {
+                let (tap, finish) = crate::recording::start(path, in_rate, channels as u16)?;
+                if let Ok(mut guard) = self.tap.lock() { *guard = Some(tap); }
+                self.finish = Some(finish);
+            }
+        }
+        let tap = self.tap.clone();
+        let sink = move |frames: &[f32]| {
+            if let Ok(mut guard) = tap.lock() {
+                if let Some(tap) = guard.as_mut() { tap.feed(frames); }
+            }
+            pipe.feed(frames);
+        };
+
+        let stream = match sample_format {
+            SampleFormat::F32 => typed::<f32>(&device, &config, sink, failure.clone()),
+            SampleFormat::I16 => typed::<i16>(&device, &config, sink, failure.clone()),
+            SampleFormat::U16 => typed::<u16>(&device, &config, sink, failure.clone()),
+            SampleFormat::I32 => typed::<i32>(&device, &config, sink, failure.clone()),
+            SampleFormat::I8 => typed::<i8>(&device, &config, sink, failure.clone()),
+            other => Err(anyhow!("unsupported sample format: {other}")),
+        };
+        match stream {
+            Ok(stream) => Ok(stream),
+            Err(error) => {
+                // The recording was started for a stream that never opened.
+                if let Some(finish) = self.finish.take() { finish.abort(); }
+                if let Ok(mut guard) = self.tap.lock() { *guard = None; }
+                Err(error)
+            }
+        }
+    }
+
+    /// Ends the recording: its format belongs to the device that started it, so a new device
+    /// cannot keep writing into the same file.
+    fn close_recording(&mut self) -> Option<Result<PathBuf>> {
+        self.recording_done = true;
+        let finish = self.finish.take()?;
+        let tap = self.tap.lock().ok().and_then(|mut guard| guard.take());
+        Some(match tap {
+            Some(tap) => crate::recording::close(tap, finish),
+            None => {
+                finish.abort();
+                Err(anyhow!("the recording was already closed"))
+            }
+        })
+    }
+}
+
+/// The default output, in the id form the picker uses (`sys|<endpoint>`).
+#[cfg(windows)]
+fn default_output_id() -> Option<String> {
+    default_device_id(true)
+}
+
+/// The device to capture after the one we had is gone. Only the system path follows the
+/// default output; a microphone that was unplugged is simply gone.
+#[cfg(windows)]
+fn next_device_after_loss(current: &str, default: Option<&str>) -> Option<String> {
+    let (kind, _) = current.split_once(SEP)?;
+    if kind != SYS { return None; }
+    let default = default?;
+    if default == current { return None; }
+    Some(default.to_string())
+}
+
+/// Waits for the delay, but a stop request cuts it short. Returns true when the wait was cut
+/// short.
+pub(crate) fn wait_or_stop(delay: Duration, stop: &AtomicBool) -> bool {
+    let deadline = std::time::Instant::now() + delay;
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
 }
 
 /// Whether `id` is the system-audio entry for the default output — the device we play on.
@@ -304,46 +530,11 @@ fn is_default_output(id: &str) -> bool {
         .is_some_and(|d| d.to_string() == target)
 }
 
-fn build(id: &str, rate: u32, side: Option<mix::Side>, tx: Sender<PathFrame>, level: InputLevel, dropped: Arc<AtomicU64>, recording_path: Option<PathBuf>, on_error: CaptureErrorHandler) -> Result<(cpal::Stream, Option<crate::recording::Finish>)> {
-    let (device, supported) = find(id)?;
-    let sample_format = supported.sample_format();
-    let channels = supported.channels() as usize;
-    let in_rate = supported.sample_rate();
-    let config: cpal::StreamConfig = supported.into();
-
-    let mut pipe = Pipe::new(in_rate, channels, rate, side, tx, level, dropped);
-    let (mut recording, finish) = if let Some(path) = recording_path {
-        let (tap, finish) = crate::recording::start(path, in_rate, channels as u16)?;
-        (Some(tap), Some(finish))
-    } else { (None, None) };
-    let sink = move |frames: &[f32]| {
-        if let Some(tap) = &mut recording { tap.feed(frames); }
-        pipe.feed(frames);
-    };
-
-    let stream = match sample_format {
-        SampleFormat::F32 => typed::<f32>(&device, &config, sink, side, on_error.clone()),
-        SampleFormat::I16 => typed::<i16>(&device, &config, sink, side, on_error.clone()),
-        SampleFormat::U16 => typed::<u16>(&device, &config, sink, side, on_error.clone()),
-        SampleFormat::I32 => typed::<i32>(&device, &config, sink, side, on_error.clone()),
-        SampleFormat::I8 => typed::<i8>(&device, &config, sink, side, on_error.clone()),
-        other => Err(anyhow!("unsupported sample format: {other}")),
-    };
-    match stream {
-        Ok(stream) => Ok((stream, finish)),
-        Err(error) => {
-            if let Some(finish) = finish { finish.abort(); }
-            Err(error)
-        }
-    }
-}
-
 fn typed<T>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
     mut sink: impl FnMut(&[f32]) + Send + 'static,
-    side: Option<mix::Side>,
-    on_error: CaptureErrorHandler,
+    failure: StreamFailure,
 ) -> Result<cpal::Stream>
 where
     T: SizedSample + Send + 'static,
@@ -358,8 +549,9 @@ where
             sink(&scratch);
         },
         // A dead input stream used to be printed to stderr, which a windowed app never shows:
-        // the capture was simply gone and the session said nothing about it.
-        move |e| on_error((side, format!("Audio stream error: {e}"))),
+        // the capture was simply gone and the session said nothing about it. The capture thread
+        // hears about it now and decides whether the device can be replaced.
+        move |e| failure.report(format!("Audio stream error: {e}")),
         None,
     )?;
     Ok(stream)
@@ -793,6 +985,23 @@ pub fn read_sides(level: &InputLevel, mic: &InputLevel, speaker: &InputLevel) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The system path follows the default output when its device disappears: the new default
+    /// is the only device that can take over.
+    #[cfg(windows)]
+    #[test]
+    fn a_lost_output_device_is_replaced_by_the_new_default() {
+        assert_eq!(next_device_after_loss("sys|old", Some("sys|new")), Some("sys|new".to_string()));
+        assert_eq!(next_device_after_loss("sys|old", Some("sys|old")), None);
+        assert_eq!(next_device_after_loss("sys|old", None), None);
+    }
+
+    /// A microphone that was unplugged is simply gone: nothing can take its place.
+    #[cfg(windows)]
+    #[test]
+    fn a_microphone_is_never_replaced() {
+        assert_eq!(next_device_after_loss("mic|headset", Some("sys|new")), None);
+    }
 
     /// Recognition per path needs to know which path a chunk came from, and the only mark the
     /// id carries is the prefix the picker minted. A USB conference speakerphone is one device

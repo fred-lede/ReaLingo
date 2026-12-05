@@ -129,21 +129,6 @@ impl Drop for Session {
     }
 }
 
-/// Waits for the delay, but a stop request cuts it short. Returns true when the wait was cut
-/// short.
-fn wait_or_stop(delay: Duration, stop: &AtomicBool) -> bool {
-    let deadline = std::time::Instant::now() + delay;
-    loop {
-        if stop.load(Ordering::Relaxed) {
-            return true;
-        }
-        if std::time::Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-}
-
 /// Returns once capture is running, plus the worker to join after stopping.
 pub fn start(mut pipe: Pipe, stop: Arc<AtomicBool>, recording_path: Option<PathBuf>, on_error: CaptureErrorHandler, on_recording: impl FnOnce(Result<PathBuf>) + Send + 'static) -> Result<std::thread::JoinHandle<()>> {
     let (mut recording, finish) = if let Some(path) = recording_path {
@@ -218,7 +203,7 @@ unsafe fn capture(pipe: &mut Pipe, stop: &AtomicBool, ready: &Sender<Result<(), 
                     break;
                 };
                 attempt += 1;
-                if wait_or_stop(delay, stop) {
+                if super::wait_or_stop(delay, stop) {
                     break;
                 }
                 // Try again: a fresh activation binds to whatever the default output is now.
