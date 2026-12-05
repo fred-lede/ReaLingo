@@ -158,7 +158,9 @@ impl LocalTranslator {
         Ok(())
     }
 
-    /// The context the translation worker keeps for the whole session.
+    /// The context the translation worker keeps for the whole session. Windows only: macOS
+    /// still passes None and takes one temporary context per sentence (see `translate_loop`).
+    #[cfg(windows)]
     pub fn new_context(&self) -> Result<LlamaContext<'_>, String> {
         let params = LlamaContextParams::default()
             .with_n_ctx(std::num::NonZeroU32::new(TRANSLATION_CONTEXT))

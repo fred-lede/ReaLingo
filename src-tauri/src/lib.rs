@@ -1009,7 +1009,9 @@ fn join_bounded(handle: std::thread::JoinHandle<()>) -> bool {
 }
 
 /// Whether the models can be dropped. A session that is still running is using them, and
-/// dropping a model under a native decode is one of the ways ggml aborts.
+/// dropping a model under a native decode is one of the ways ggml aborts. Windows asks before
+/// its shutdown teardown; macOS clears unconditionally (see `configure_metal_backend`).
+#[cfg(any(windows, test))]
 fn should_clear_models(state: &AppState) -> bool {
     !state.session_active.load(Ordering::SeqCst)
 }

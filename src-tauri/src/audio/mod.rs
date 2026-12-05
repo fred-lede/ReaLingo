@@ -21,6 +21,9 @@
 //! ([`wasapi`]), macOS to a tap that lists our process as excluded ([`tap`]).
 //! Linux has no such filter, so the frontend does not offer speaking with system audio there.
 
+// AAudio is the only thing this module speaks and its one call site is android-only, but it is
+// compiled on desktop too so the tests in it keep running where CI can see them.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 mod android;
 // The mixer needs no device, so it is compiled everywhere the app can capture audio.
 pub(crate) mod mix;

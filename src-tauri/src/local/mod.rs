@@ -173,7 +173,7 @@ mod tests {
             crate::configure_metal_backend();
             let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
             let qwen = repo.join("models/translation/Qwen3-4B-Q4_K_M.gguf");
-            let mut translator = LocalTranslator::load(&qwen).unwrap().translator;
+            let translator = LocalTranslator::load(&qwen).unwrap().translator;
             // macOS keeps the old behaviour: one temporary context per sentence, so the
             // translation is called without a session context.
             translator.translate(None, "Hello, world.", "Traditional Chinese", "", true, &[], &[]).unwrap();
