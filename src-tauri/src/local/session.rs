@@ -634,7 +634,7 @@ impl LocalSession {
         // and `start_stream` has just cleared it for the new session.
         let app_state = app.state::<crate::AppState>();
         let segments = &app_state.speaker_segments;
-    let sides = &app_state.sides;
+        let sides = &app_state.sides;
 
         std::thread::scope(|scope| {
             let translation_matcher = &matcher;
@@ -647,7 +647,16 @@ impl LocalSession {
                     // GPU's KV cache and fragments memory. macOS keeps the old behaviour and
                     // passes None, so every sentence still gets its own temporary context.
                     #[cfg(windows)]
-                    let mut ctx = Some(translator.new_context()?);
+                    let mut ctx = match translator.new_context() {
+                        Ok(ctx) => Some(ctx),
+                        // A context this size can be refused by a GPU that already holds the
+                        // models. Losing the whole session over it would be a new way to die
+                        // silently, so fall back to one context per sentence instead.
+                        Err(error) => {
+                            crate::diagnostics::note(&format!("llm session context refused: {error}; using one context per sentence"));
+                            None
+                        }
+                    };
                     #[cfg(not(windows))]
                     let mut ctx: Option<&mut LlamaContext<'_>> = None;
                     Self::translate_loop(app, settings, target_language_name, translator, ctx.as_mut().map(|ctx| &mut *ctx), translation_matcher, translation_rx)

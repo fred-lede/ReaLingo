@@ -103,13 +103,14 @@ pub fn fits_in_session_context(tokens: usize) -> bool {
 /// The notice the user gets when the translation model could not use the GPU.
 pub const CPU_FALLBACK_NOTICE: &str = "Translation model fell back to CPU.";
 
-/// Whether a failed GPU attempt is worth a CPU retry.
+/// Whether a GPU model that loaded but could not decode its first prompt is retried on the CPU.
 ///
-/// Two things can go wrong on the GPU: the model does not load at all, or it loads and then
-/// cannot decode its first prompt. The second one is the dangerous one, because it happens
-/// inside the native library, where the only thing Rust gets to see is an error.
-fn needs_cpu_fallback(gpu_load_failed: bool, gpu_warmup_failed: bool) -> bool {
-    gpu_load_failed || gpu_warmup_failed
+/// A model that would not load at all has always been retried on the CPU, on both platforms. A
+/// warm-up failure is newer ground: on Windows it usually means the GPU ran out of room, and the
+/// CPU can still translate. macOS keeps today's behaviour, where a warm-up failure is simply a
+/// load failure - nothing there has shown the failure, and macOS is not what is being stabilised.
+fn retries_warmup_failure_on_cpu() -> bool {
+    cfg!(windows)
 }
 
 /// A translator that was loaded, and whether the load had to leave the GPU behind.
@@ -119,9 +120,9 @@ pub struct LoadedTranslator {
     pub cpu_fallback: Option<String>,
 }
 
-/// The index the sampler reads for the last token of a batch. An empty batch
-/// would underflow to `usize::MAX` in a release build, and that index goes
-/// straight into the C sampler as an out-of-bounds read.
+/// The index the sampler reads for the last token of a batch. `n_tokens` is an `i32`, so an
+/// empty batch would ask for row `-1` and that index goes straight into the C sampler as an
+/// out-of-bounds read; the caller refuses an empty batch, this only keeps the arithmetic safe.
 fn last_token_index(token_count: i32) -> i32 {
     (token_count - 1).max(0)
 }
@@ -179,7 +180,6 @@ impl LocalTranslator {
         // A model that loads but cannot decode dies inside the native library, where the only
         // thing Rust sees is an error. The CPU can still translate, so Windows retries there;
         // macOS keeps today's behaviour, where a warm-up failure is a load failure.
-        let retry_warmup_failure = needs_cpu_fallback(false, true) && cfg!(windows);
         let (model, candidate_backend) = match gpu_result {
             Ok(model) => {
                 let lines: Vec<_> = gpu_evidence.iter().map(String::as_str).collect();
@@ -199,7 +199,7 @@ impl LocalTranslator {
         let translator = Self::from_model(model, backend, candidate_backend)?;
         match translator.ready() {
             Ok(()) => Ok(LoadedTranslator { translator, cpu_fallback: None }),
-            Err(gpu_error) if retry_warmup_failure => {
+            Err(gpu_error) if retries_warmup_failure_on_cpu() => {
                 let translator = Self::load_on_cpu(path, backend).map_err(|cpu_error| {
                     format!(
                         "Translation model failed on the GPU ({gpu_error}) and on the CPU ({cpu_error})"
@@ -325,11 +325,16 @@ impl LocalTranslator {
         // A prompt that fits keeps using the session's context; one that does not gets a
         // context of its own for this call only, the way every sentence used to get one.
         if let Some(session_ctx) = ctx.as_deref_mut().filter(|_| fits_in_session_context(tokens.len())) {
+            crate::diagnostics::note(&format!("llm.decode tokens={} context=session", tokens.len()));
             return self.generate_with_context(session_ctx, &tokens, retry);
         }
         let ctx_size = tokens.len().saturating_add(256).max(512) as u32;
-        let ctx_params =
-            LlamaContextParams::default().with_n_ctx(std::num::NonZeroU32::new(ctx_size));
+        // The same thread cap as the session's context, so a long prompt cannot quietly load
+        // every core the machine has.
+        let ctx_params = LlamaContextParams::default()
+            .with_n_ctx(std::num::NonZeroU32::new(ctx_size))
+            .with_n_threads(translation_threads() as i32);
+        crate::diagnostics::note(&format!("llm.decode tokens={} context=temporary n_ctx={ctx_size}", tokens.len()));
         let mut temporary = self
             .model
             .new_context(self.backend, ctx_params)
@@ -350,6 +355,11 @@ impl LocalTranslator {
         batch
             .add_sequence(tokens, 0, false)
             .map_err(|e| e.to_string())?;
+        if batch.n_tokens() <= 0 {
+            // An empty batch has no last token to sample, and asking for row `-1` reads out of
+            // bounds inside the C library.
+            return Err("the translation prompt produced no tokens".to_string());
+        }
         ctx.decode(&mut batch)
             .map_err(|e| format!("GGUF prompt decode: {e}"))?;
         let mut sampler = if self.qwen3 && !retry {
@@ -503,7 +513,7 @@ fn translate_with_fallback(
 mod tests {
     use super::{
         all_terms, cpu_model_params, fits_in_session_context, judge_translation, last_token_index,
-        looks_like_context_leak, needs_cpu_fallback, strip_terminology_echo, translate_with_fallback,
+        looks_like_context_leak, retries_warmup_failure_on_cpu, strip_terminology_echo, translate_with_fallback,
         translation_threads, translation_user_text, TranslationOutcome, CPU_FALLBACK_NOTICE,
     };
 
@@ -524,18 +534,8 @@ mod tests {
     }
 
     #[test]
-    fn the_cpu_is_used_when_the_gpu_load_failed() {
-        assert!(needs_cpu_fallback(true, false));
-    }
-
-    #[test]
-    fn the_cpu_is_used_when_the_gpu_loaded_but_the_first_decode_failed() {
-        assert!(needs_cpu_fallback(false, true));
-    }
-
-    #[test]
-    fn the_gpu_is_kept_when_nothing_failed() {
-        assert!(!needs_cpu_fallback(false, false));
+    fn only_windows_retries_a_warmup_failure_on_the_cpu() {
+        assert_eq!(retries_warmup_failure_on_cpu(), cfg!(windows));
     }
 
     #[test]

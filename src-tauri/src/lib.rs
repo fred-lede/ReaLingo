@@ -652,7 +652,7 @@ async fn start_stream(
     source: Source,
     target_language_name: String,
 ) -> Result<(), String> {
-    halt(&state);
+    halt(&app, &state);
     // The previous session may still be holding the models lock. It is asked to stop above,
     // but a session that is still winding down is a reason to say so, not to wait forever.
     if let Some(message) = session_busy_error(&state) {
@@ -952,7 +952,7 @@ fn write_text(path: String, contents: String) -> Result<(), String> {
 
 #[tauri::command]
 async fn stop_stream(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    request_stop(&state);
+    request_stop(&app, &state);
     // Cancellation before readiness needs no server drain and no final transcript.
     // Abort the socket task as well as signalling it, then make the result queryable.
     let status = held(&state.health).status.clone();
@@ -965,10 +965,12 @@ async fn stop_stream(app: AppHandle, state: State<'_, AppState>) -> Result<(), S
     Ok(())
 }
 
-fn request_stop(state: &State<AppState>) {
+fn request_stop(app: &AppHandle, state: &State<AppState>) {
     if let Some(stop) = held(&state.running).as_ref() {
         stop.store(true, Ordering::Relaxed);
-        join_capture(state, &stop);
+        if !join_capture(state, &stop) {
+            abandoned_capture(app);
+        }
     }
     state.level.reset();
     state.level_mic.reset();
@@ -1012,13 +1014,27 @@ fn should_clear_models(state: &AppState) -> bool {
     !state.session_active.load(Ordering::SeqCst)
 }
 
+/// The capture thread was still running when we stopped waiting for it. That thread is what
+/// finishes a recording - it joins the writer and renames the file - so the file the user was
+/// told is saved is still a `.partial` here. The window is closing; the note is for the log the
+/// user is asked to send when a recording goes missing.
+fn abandoned_capture(app: &AppHandle) {
+    let place = recordings_dir(app.clone()).unwrap_or_else(|_| "the app's data directory".to_string());
+    crate::diagnostics::note(&format!(
+        "capture.join timed out after {}s; a recording in {place} may still be a .partial file",
+        CAPTURE_JOIN_TIMEOUT.as_secs()
+    ));
+}
+
 pub(crate) fn request_exit(app: &AppHandle) {
     let state = app.state::<AppState>();
     state.exiting.store(true, Ordering::SeqCst);
     let stop = held(&state.running).clone();
     if let Some(stop) = stop {
         stop.store(true, Ordering::Relaxed);
-        join_capture(&state, &stop);
+        if !join_capture(&state, &stop) {
+            abandoned_capture(app);
+        }
         state.level.reset();
         state.level_mic.reset();
         state.level_sys.reset();
@@ -1030,7 +1046,9 @@ pub(crate) fn request_exit(app: &AppHandle) {
 fn finish_session(app: &AppHandle, stop: &Arc<AtomicBool>) {
     let state = app.state::<AppState>();
     stop.store(true, Ordering::Relaxed);
-    join_capture(&state, stop);
+    if !join_capture(&state, stop) {
+        abandoned_capture(app);
+    }
     {
         let mut running = held(&state.running);
         if running.as_ref().is_some_and(|current| Arc::ptr_eq(current, stop)) {
@@ -1046,7 +1064,9 @@ fn finish_session(app: &AppHandle, stop: &Arc<AtomicBool>) {
 fn finish_shutdown(app: &AppHandle, state: &AppState) {
     if let Some((stop, handle)) = held(&state.capture).take() {
         stop.store(true, Ordering::Relaxed);
-        join_bounded(handle);
+        if !join_bounded(handle) {
+            abandoned_capture(app);
+        }
     }
     #[cfg(windows)]
     if should_clear_models(state) {
@@ -1070,8 +1090,8 @@ fn configure_metal_backend() {
     std::env::set_var("GGML_METAL_NO_RESIDENCY", "1");
 }
 
-fn halt(state: &State<AppState>) {
-    request_stop(state);
+fn halt(app: &AppHandle, state: &State<AppState>) {
+    request_stop(app, state);
     held(&state.running).take();
     if let Some(task) = held(&state.task).take() { task.abort(); }
 }
