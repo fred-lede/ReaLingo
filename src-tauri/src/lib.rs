@@ -492,7 +492,10 @@ mod capture_error_tests {
 
 #[cfg(test)]
 mod state_lock_tests {
-    use super::{held, lock_models, lock_models_wait, session_busy_error, AppState, SESSION_BUSY};
+    use super::{
+        held, join_bounded, lock_models, lock_models_wait, session_busy_error, should_clear_models, AppState,
+        SESSION_BUSY,
+    };
     use std::sync::{Arc, Mutex};
 
     /// The crash shape this exists for: a thread panics holding the lock, the lock is poisoned,
@@ -600,6 +603,34 @@ mod state_lock_tests {
         assert!(session_busy_error(&state).is_none(), "nothing is running yet");
         state.session_active.store(true, std::sync::atomic::Ordering::SeqCst);
         assert_eq!(session_busy_error(&state), Some(SESSION_BUSY.to_string()));
+    }
+
+    /// A device that never comes back must not freeze the window, and killing the thread would
+    /// kill the decode it is in the middle of.
+    #[test]
+    fn join_bounded_gives_up_instead_of_blocking() {
+        let handle = std::thread::spawn(|| std::thread::sleep(std::time::Duration::from_secs(30)));
+        let started = std::time::Instant::now();
+        let joined = join_bounded(handle);
+        let waited = started.elapsed();
+        assert!(!joined, "the thread is still running");
+        assert!(waited < std::time::Duration::from_secs(4), "the wait was bounded");
+    }
+
+    /// A thread that is already done is joined straight away.
+    #[test]
+    fn join_bounded_returns_true_when_the_thread_is_already_done() {
+        let handle = std::thread::spawn(|| {});
+        assert!(join_bounded(handle), "the thread had already finished");
+    }
+
+    /// The models must not be dropped while a session is still using them.
+    #[test]
+    fn the_models_are_not_cleared_while_a_session_is_still_running() {
+        let state = AppState::default();
+        assert!(should_clear_models(&state), "nothing is running yet");
+        state.session_active.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(!should_clear_models(&state), "the session still holds the models");
     }
 }
 
@@ -931,14 +962,41 @@ fn request_stop(state: &State<AppState>) {
     state.level_sys.reset();
 }
 
-fn join_capture(state: &AppState, stop: &Arc<AtomicBool>) {
+fn join_capture(state: &AppState, stop: &Arc<AtomicBool>) -> bool {
     let capture = {
         let mut capture = held(&state.capture);
         if capture.as_ref().is_some_and(|(current, _)| Arc::ptr_eq(current, stop)) {
             capture.take()
         } else { None }
     };
-    if let Some((_, handle)) = capture { let _ = handle.join(); }
+    match capture {
+        Some((_, handle)) => join_bounded(handle),
+        None => true,
+    }
+}
+
+/// How long the window waits for a capture thread before letting it go. A device that never
+/// comes back must not freeze the window, and killing the thread would kill the decode it is
+/// in the middle of.
+const CAPTURE_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Waits for a thread to finish, but not forever. Returns false when it was left running.
+fn join_bounded(handle: std::thread::JoinHandle<()>) -> bool {
+    let deadline = std::time::Instant::now() + CAPTURE_JOIN_TIMEOUT;
+    while !handle.is_finished() {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let _ = handle.join();
+    true
+}
+
+/// Whether the models can be dropped. A session that is still running is using them, and
+/// dropping a model under a native decode is one of the ways ggml aborts.
+fn should_clear_models(state: &AppState) -> bool {
+    !state.session_active.load(Ordering::SeqCst)
 }
 
 pub(crate) fn request_exit(app: &AppHandle) {
@@ -975,10 +1033,20 @@ fn finish_session(app: &AppHandle, stop: &Arc<AtomicBool>) {
 fn finish_shutdown(app: &AppHandle, state: &AppState) {
     if let Some((stop, handle)) = held(&state.capture).take() {
         stop.store(true, Ordering::Relaxed);
-        let _ = handle.join();
+        join_bounded(handle);
     }
-    #[cfg(any(target_os = "macos", windows))]
-    held(&state.local_models).clear();
+    #[cfg(windows)]
+    if should_clear_models(state) {
+        held(&state.local_models).clear();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // macOS keeps the explicit teardown: ggml's Metal finalizer is guarded by
+        // GGML_METAL_NO_RESIDENCY (see configure_metal_backend), and the pinned test
+        // metal_process_exit_with_live_translation_model_does_not_abort covers this path.
+        // Do not change macOS behaviour here.
+        held(&state.local_models).clear();
+    }
     app.exit(0);
 }
 
