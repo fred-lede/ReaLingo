@@ -181,7 +181,22 @@ unsafe fn capture(pipe: &mut Pipe, stop: &AtomicBool, ready: &Sender<Result<(), 
     loop {
         let session = match activate_and_start() {
             Ok(session) => session,
-            Err(error) => return Err(anyhow!(error)),
+            // The first activation is the startup handshake: if it fails, the command fails.
+            Err(error) if attempt == 0 => return Err(anyhow!(error)),
+            // A reconnect can fail to activate for the very reason the stream died. The
+            // handshake is long over by then, so the ladder and `on_error` still apply.
+            Err(error) => {
+                let Some(delay) = super::reconnect_delays().get(attempt).copied() else {
+                    on_error((pipe.side, format!("The system audio capture could not be restarted: {error}")));
+                    break;
+                };
+                attempt += 1;
+                crate::diagnostics::note(&format!("capture.retry attempt={attempt} after an activation failure: {error}"));
+                if super::wait_or_stop(delay, stop) {
+                    break;
+                }
+                continue;
+            }
         };
         // The first activation tells the caller that capture is running. A reconnect has no
         // reader left on that channel, which is fine.
@@ -199,10 +214,11 @@ unsafe fn capture(pipe: &mut Pipe, stop: &AtomicBool, ready: &Sender<Result<(), 
                     break;
                 }
                 let Some(delay) = super::reconnect_delays().get(attempt).copied() else {
-                    on_error((pipe.side, "The system audio device disappeared and no new default output could be captured".to_string()));
+                    on_error((pipe.side, format!("The system audio device disappeared and could not be captured again: {error}")));
                     break;
                 };
                 attempt += 1;
+                crate::diagnostics::note(&format!("capture.retry attempt={attempt} after {error}"));
                 if super::wait_or_stop(delay, stop) {
                     break;
                 }
@@ -340,9 +356,10 @@ mod tests {
         assert!(!is_device_invalidated(0));
     }
 
-    /// Three tries with a growing pause, then the user is told.
+    /// The waiting schedule a lost device gets: three tries, growing pauses. The ladder itself
+    /// needs a real device to exercise, so this pins only the table it reads.
     #[test]
-    fn the_reconnect_gives_up_after_three_tries() {
+    fn the_reconnect_waits_three_times_with_a_growing_pause() {
         let delays = super::super::reconnect_delays();
         assert_eq!(delays.len(), 3);
         assert_eq!(delays[0], Duration::from_millis(300));

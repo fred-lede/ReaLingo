@@ -284,41 +284,51 @@ pub fn start(
                 std::thread::sleep(Duration::from_millis(60));
             }
             if stop.load(Ordering::Relaxed) { break; }
-            // The stream died. On Windows the system path can follow the default output that
-            // exists now; a microphone that was unplugged is simply gone.
+            // The stream died. Windows can put the system path back on an output device - the
+            // default may have moved, or the same endpoint may come back on its own. A
+            // microphone that was unplugged is simply gone.
             let message = failure.take().unwrap_or_else(|| "The audio device stopped".to_string());
-            #[cfg(windows)]
-            let next = next_device_after_loss(&current_id, default_output_id().as_deref());
-            #[cfg(not(windows))]
-            let next: Option<String> = None;
-            let Some(next_id) = next else {
+            if retry_target(&current_id, default_output_id().as_deref()).is_none() {
                 on_error((side, message));
                 break;
-            };
+            }
             // The recording was written with the first device's format, and another device can
-            // have another one, so the recording ends here.
+            // have another one, so the recording ends here. The user is told: a recording that
+            // stops in the middle of a meeting is otherwise invisible.
             if let Some(result) = capture.close_recording() {
                 crate::diagnostics::note("capture.recording closed because the device changed");
+                on_error((None, "The recording ended when the audio device changed".to_string()));
                 if let Some(report) = on_recording.take() { report(result); }
             }
-            let mut rebuilt = None;
+            let mut rebuilt: Option<(cpal::Stream, String)> = None;
+            let mut reopen_error = String::new();
             while attempt < reconnect_delays().len() {
                 let delay = reconnect_delays()[attempt];
                 attempt += 1;
                 if wait_or_stop(delay, &stop) { break; }
                 failure.reset();
-                match capture.open(&next_id, &failure).and_then(play) {
-                    Ok(new_stream) => { rebuilt = Some(new_stream); break; }
-                    Err(error) => { failure.report(error.to_string()); }
+                // The machine may have chosen another default while we were waiting.
+                let target = retry_target(&current_id, default_output_id().as_deref())
+                    .unwrap_or_else(|| current_id.clone());
+                match capture.open(&target, &failure).and_then(play) {
+                    Ok(new_stream) => { rebuilt = Some((new_stream, target)); break; }
+                    Err(error) => { reopen_error = error.to_string(); failure.report(reopen_error.clone()); }
                 }
             }
-            let Some(new_stream) = rebuilt else {
-                on_error((side, "The system audio device disappeared and no new default output could be captured".to_string()));
+            let Some((new_stream, target)) = rebuilt else {
+                // The user pressing Stop in the middle of the waiting is not a device failure.
+                if stop.load(Ordering::Relaxed) { break; }
+                let detail = if reopen_error.is_empty() {
+                    message
+                } else {
+                    format!("{message}; opening it again said: {reopen_error}")
+                };
+                on_error((side, detail));
                 break;
             };
             stream = new_stream;
-            current_id = next_id;
-            crate::diagnostics::note(&format!("capture.reconnected attempt={attempt}"));
+            current_id = target;
+            crate::diagnostics::note(&format!("capture.reconnected attempt={attempt} device={current_id}"));
         }
         drop(stream);
         if let Some(finish) = capture.finish.take() {
@@ -444,6 +454,10 @@ impl Capture {
             }
         }
         let tap = self.tap.clone();
+        // The tap is behind a Mutex so a reconnect can take it out and finish the file while
+        // this callback is still running. Inside the callback the lock is only ever held for
+        // the length of one frame, and only this thread and an open/close take it, so the
+        // audio thread never waits on it in practice.
         let sink = move |frames: &[f32]| {
             if let Ok(mut guard) = tap.lock() {
                 if let Some(tap) = guard.as_mut() { tap.feed(frames); }
@@ -486,21 +500,27 @@ impl Capture {
     }
 }
 
-/// The default output, in the id form the picker uses (`sys|<endpoint>`).
-#[cfg(windows)]
-fn default_output_id() -> Option<String> {
-    default_device_id(true)
+/// The device to open after the captured one died. Only the system path is reopened: a
+/// microphone that was unplugged is gone. Reopening follows the default output when the
+/// machine has moved on, and otherwise tries the same endpoint again - cpal reports both an
+/// invalidated endpoint and one momentarily taken by an exclusive-mode app as a lost device,
+/// and both of those clear by themselves.
+fn retry_target(current: &str, default: Option<&str>) -> Option<String> {
+    // Following the default output is Windows behaviour; other platforms end the path where
+    // cpal says the device died.
+    if !cfg!(windows) {
+        return None;
+    }
+    let (kind, _) = current.split_once(SEP)?;
+    if kind != SYS {
+        return None;
+    }
+    Some(default.unwrap_or(current).to_string())
 }
 
-/// The device to capture after the one we had is gone. Only the system path follows the
-/// default output; a microphone that was unplugged is simply gone.
-#[cfg(windows)]
-fn next_device_after_loss(current: &str, default: Option<&str>) -> Option<String> {
-    let (kind, _) = current.split_once(SEP)?;
-    if kind != SYS { return None; }
-    let default = default?;
-    if default == current { return None; }
-    Some(default.to_string())
+/// The default output, in the id form the picker uses (`sys|<endpoint>`).
+fn default_output_id() -> Option<String> {
+    default_device_id(true)
 }
 
 /// Waits for the delay, but a stop request cuts it short. Returns true when the wait was cut
@@ -986,21 +1006,28 @@ pub fn read_sides(level: &InputLevel, mic: &InputLevel, speaker: &InputLevel) ->
 mod tests {
     use super::*;
 
-    /// The system path follows the default output when its device disappears: the new default
-    /// is the only device that can take over.
+    /// The system path reopens an output device when it dies: if the machine picked another
+    /// default, that is the one to follow.
     #[cfg(windows)]
     #[test]
     fn a_lost_output_device_is_replaced_by_the_new_default() {
-        assert_eq!(next_device_after_loss("sys|old", Some("sys|new")), Some("sys|new".to_string()));
-        assert_eq!(next_device_after_loss("sys|old", Some("sys|old")), None);
-        assert_eq!(next_device_after_loss("sys|old", None), None);
+        assert_eq!(retry_target("sys|old", Some("sys|new")), Some("sys|new".to_string()));
+    }
+
+    /// A device that is still the default is worth opening again: an exclusive-mode grab or a
+    /// momentary endpoint glitch is reported as a lost device and usually clears by itself.
+    #[cfg(windows)]
+    #[test]
+    fn a_dead_output_that_is_still_the_default_is_reopened() {
+        assert_eq!(retry_target("sys|old", Some("sys|old")), Some("sys|old".to_string()));
+        assert_eq!(retry_target("sys|old", None), Some("sys|old".to_string()));
     }
 
     /// A microphone that was unplugged is simply gone: nothing can take its place.
     #[cfg(windows)]
     #[test]
     fn a_microphone_is_never_replaced() {
-        assert_eq!(next_device_after_loss("mic|headset", Some("sys|new")), None);
+        assert_eq!(retry_target("mic|headset", Some("sys|new")), None);
     }
 
     /// Recognition per path needs to know which path a chunk came from, and the only mark the
