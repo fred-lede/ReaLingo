@@ -236,6 +236,15 @@ xcode-select --install
 # Windows：Visual Studio Build Tools（C++ 桌面开发）+ WebView2（Win11 自带）
 ```
 
+Windows 还要两样东西在 `PATH` 里，否则编到 `llama-cpp-sys-2` 就停：`nasm`（llama.cpp 的 x86
+kernel）和 `cmake`。Build Tools 自带的 cmake 藏在
+`…\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin`，默认不在 `PATH` 上，缺了
+会得到 `is 'cmake' not installed?`。走 GPU 版（`npm run build:win`）另外要 `CUDA_PATH` 指向 CUDA
+Toolkit，缺了 `whisper-rs-sys` 的 build script 直接 panic。`cl … warning D9025: 正在以 '/MT' 取代
+'/MD'` 是预期噪声：`src-tauri/.cargo/config.toml` 刻意静态链接 CRT。自己跑 cargo 时要在
+`src-tauri` 里跑，否则那份 config 读不到，链接会报 `LNK2038 RuntimeLibrary 不符`（两条 npm 脚本
+由 tauri CLI 代跑 cargo，不受影响）。
+
 调试运行中的界面（`scripts/cdp.mjs`）—— WebView2 里看不到 DevTools 时很有用，
 可以直接在真实应用的页面里求值，而不是靠猜：
 

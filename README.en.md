@@ -268,6 +268,17 @@ xcode-select --install
 # Windows: Visual Studio Build Tools (Desktop C++) + WebView2 (bundled with Win11)
 ```
 
+On Windows three more prerequisites bite, and only there: `nasm` (llama.cpp's x86 kernels) and
+`cmake` must be on `PATH` — the cmake shipped with Build Tools hides in
+`…\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin` and is not on `PATH` by
+default, so a missing one surfaces as `is 'cmake' not installed?` inside `llama-cpp-sys-2`. For
+`npm run build:win` (the GPU build), `CUDA_PATH` must point at the CUDA Toolkit; without it the
+`whisper-rs-sys` build script panics outright. The `cl … warning D9025: overriding '/MD' with '/MT'`
+line is expected noise — `src-tauri/.cargo/config.toml` pins a static CRT on purpose. If you run
+`cargo` yourself, do it from inside `src-tauri` or that config is not read and linking fails with
+`LNK2038` (RuntimeLibrary mismatch); the two npm scripts are safe because the tauri CLI runs cargo
+there for you.
+
 Inspecting the running UI (`scripts/cdp.mjs`) — useful because WebView2 gives you no DevTools;
 it evaluates JavaScript inside the real app instead of leaving you to guess:
 
