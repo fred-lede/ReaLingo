@@ -10,6 +10,7 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// The file inside the app's data directory.
 pub const FILE: &str = "native.log";
@@ -20,6 +21,107 @@ const MAX_BYTES: u64 = 512 * 1024;
 /// The app's breadcrumbs, written into the app's data directory.
 pub struct Log {
     dir: PathBuf,
+}
+
+/// The one log the whole app writes to.
+static LOG: OnceLock<Log> = OnceLock::new();
+
+/// Point the app's breadcrumbs at the data directory.
+///
+/// On Windows this also catches the native libraries' stderr: a GUI process has no terminal, so
+/// ggml's abort message would otherwise vanish. Any failure here is swallowed - a log that
+/// cannot be opened is not a reason for the app not to start.
+pub fn install(dir: PathBuf) {
+    if installed() {
+        return;
+    }
+    // Redirect first: after this, even our own notes reach the same file.
+    let _ = redirect_standard_streams(&dir);
+    // A second install is not an error; the first one already chose the place.
+    let _ = LOG.set(Log::new(dir));
+    if let Some(log) = LOG.get() {
+        note(&format!("diagnostics installed: {}", log.path().display()));
+    }
+}
+
+/// One breadcrumb for the whole app. Does nothing before `install`.
+pub fn note(message: &str) {
+    if let Some(log) = LOG.get() {
+        log.note(message);
+    }
+}
+
+/// Whether the log has a place to write to yet.
+pub fn installed() -> bool {
+    LOG.get().is_some()
+}
+
+/// On other platforms the GUI process already writes its stderr to the system log.
+#[cfg(not(windows))]
+fn redirect_standard_streams(_dir: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Send stdout and stderr to the log file, but only when there is no console to send them to.
+#[cfg(windows)]
+fn redirect_standard_streams(dir: &Path) -> std::io::Result<()> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_APPEND_DATA, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_MODE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, OPEN_ALWAYS,
+    };
+    use windows::Win32::System::Console::{GetConsoleMode, GetStdHandle, CONSOLE_MODE, STD_ERROR_HANDLE};
+
+    // A console means the user started us from a terminal. Its stderr is where they look, so
+    // leave it alone.
+    if let Ok(stderr) = unsafe { GetStdHandle(STD_ERROR_HANDLE) } {
+        let mut mode = CONSOLE_MODE(0);
+        if unsafe { GetConsoleMode(stderr, &mut mode) }.is_ok() {
+            return Ok(());
+        }
+    }
+
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(FILE);
+    let wide: Vec<u16> = OsStr::new(&path).encode_wide().chain(std::iter::once(0)).collect();
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            FILE_APPEND_DATA.0,
+            FILE_SHARE_MODE(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0),
+            None,
+            OPEN_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+    }
+    .map_err(|error| std::io::Error::other(error.to_string()))?;
+
+    // The C runtime owns the handle from here on: the descriptor keeps it alive.
+    let fd = unsafe { _open_osfhandle(handle.0 as isize, _O_APPEND | _O_BINARY) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // Both streams point at the same descriptor. It stays open: closing it would take the app's
+    // stderr with it.
+    if unsafe { _dup2(fd, 2) } < 0 || unsafe { _dup2(fd, 1) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+const _O_APPEND: i32 = 0x0008;
+#[cfg(windows)]
+const _O_BINARY: i32 = 0x8000;
+
+#[cfg(windows)]
+#[link(name = "ucrt")]
+extern "system" {
+    fn _open_osfhandle(osfhandle: isize, flags: i32) -> i32;
+    fn _dup2(fd1: i32, fd2: i32) -> i32;
 }
 
 impl Log {
@@ -131,5 +233,14 @@ mod tests {
     fn the_app_keeps_the_native_log_module() {
         let app = include_str!("lib.rs");
         assert!(app.contains("mod diagnostics;"));
+        assert!(app.contains("diagnostics::install(dir.clone())"));
+    }
+
+    /// Before the app knows where its data directory is, a note has nowhere to go.
+    #[test]
+    fn a_note_before_the_log_is_installed_goes_nowhere() {
+        // Nothing installs the log in a test run, so the global note must be a no-op.
+        assert!(!installed());
+        note("before");
     }
 }

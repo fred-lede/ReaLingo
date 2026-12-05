@@ -224,6 +224,7 @@ mod recording_source_tests {
 
 #[tauri::command]
 fn list_devices() -> Vec<DeviceInfo> {
+    crate::diagnostics::note("frontend: asked for the devices");
     audio::list_devices()
 }
 
@@ -241,6 +242,7 @@ pub struct Platform {
 
 #[tauri::command]
 fn platform() -> Platform {
+    crate::diagnostics::note("frontend: asked for the platform");
     Platform {
         os: std::env::consts::OS,
         arch: std::env::consts::ARCH,
@@ -266,6 +268,9 @@ fn default_device(loopback: bool) -> Option<String> {
 
 #[tauri::command]
 fn input_level(state: State<AppState>) -> audio::InputLevels {
+    // The frontend polls this every 60 ms once it is up; one line says it got that far.
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(|| crate::diagnostics::note("frontend: the level timer is running"));
     // The side timeline is filled by the mixer and nothing else, so it says whether this
     // session runs two capture paths without the session having to announce it.
     if audio::side_timeline(&state.sides).is_empty() {
@@ -314,8 +319,16 @@ async fn load_local_models(app: AppHandle, state: State<'_, AppState>, settings:
     let asr_path = PathBuf::from(&settings.asr_model_path());
     let translation_path = (!settings.transcribe_only).then(|| PathBuf::from(&settings.translation_model_path));
     tauri::async_runtime::spawn_blocking(move || {
+        // The frontend swallows a failed preload, so the reason a local session
+        // would not start has to be somewhere the user can read after the fact.
+        crate::diagnostics::note("local models: waiting for the model cache");
         let mut cache = models.lock().unwrap();
+        crate::diagnostics::note("local models: loading");
         let result = cache.load_for(backend, &asr_path, translation_path.as_deref());
+        match &result {
+            Ok(()) => crate::diagnostics::note("local models: ready"),
+            Err(error) => crate::diagnostics::note(&format!("local models: failed: {error}")),
+        }
         if result.is_ok() {
             let (asr, translation) = cache.backend_report();
             for event in [
@@ -854,6 +867,9 @@ pub fn run() {
             // panic in a session thread currently leaves nothing behind but a vanished window.
             // Keep the one line that names the bug where the user can hand it over.
             if let Ok(dir) = app.path().app_data_dir() {
+                // The native libraries abort without a Rust panic, and their message goes to
+                // stderr. Point stderr at the log before anything can print to it.
+                diagnostics::install(dir.clone());
                 paniclog::install(dir);
             }
             tray::init(app.handle())?;

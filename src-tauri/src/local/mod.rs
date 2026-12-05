@@ -54,13 +54,22 @@ impl LocalModelCache {
         if self.paths.as_ref() == Some(&paths) {
             return Ok(());
         }
+        crate::diagnostics::note(&format!("asr: loading the {backend:?} model from {}", asr_path.display()));
         let mut asr = match backend {
             AsrBackend::Whisper => Box::new(WhisperEngine::load(asr_path)?) as Box<dyn AsrEngine>,
             AsrBackend::SenseVoice => Box::new(SenseVoiceEngine::load(asr_path)?) as Box<dyn AsrEngine>,
         };
-        let mut translator = translation_path.map(LocalTranslator::load).transpose()?;
+        let mut translator = match translation_path {
+            Some(path) => {
+                crate::diagnostics::note(&format!("translation: loading the model from {}", path.display()));
+                Some(LocalTranslator::load(path)?)
+            }
+            None => None,
+        };
+        crate::diagnostics::note("asr: probing the model");
         asr.ready()?;
         if let Some(t) = translator.as_mut() {
+            crate::diagnostics::note("translation: probing the model");
             t.ready()?;
         }
         self.models = Some(LocalModels { asr, translator });
