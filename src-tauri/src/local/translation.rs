@@ -1,11 +1,12 @@
 use llama_cpp_2::{
-    context::params::LlamaContextParams,
+    context::{params::LlamaContextParams, LlamaContext},
     llama_backend::LlamaBackend,
     llama_batch::LlamaBatch,
     model::{params::LlamaModelParams, LlamaChatMessage, LlamaModel},
     sampling::LlamaSampler,
+    token::LlamaToken,
 };
-use std::{path::Path, sync::OnceLock};
+use std::{path::Path, sync::{Mutex, OnceLock}};
 use super::backend_status::{capture_llama, classify_llama, BackendStatus};
 
 static BACKEND: OnceLock<Result<LlamaBackend, String>> = OnceLock::new();
@@ -80,7 +81,23 @@ pub struct LocalTranslator {
     qwen3: bool,
     backend: &'static LlamaBackend,
     candidate_backend: BackendStatus,
-    backend_status: BackendStatus,
+    backend_status: Mutex<BackendStatus>,
+}
+
+/// The size of the context the translation worker keeps for the whole session. Creating one
+/// context per sentence churns the GPU's KV cache; one per session does not.
+pub const TRANSLATION_CONTEXT: u32 = 2048;
+
+/// The translation runs beside the capture and the transcription, so it does not get every
+/// core the machine has.
+pub fn translation_threads() -> u32 {
+    std::thread::available_parallelism().map(|n| n.get().min(8) as u32).unwrap_or(4)
+}
+
+/// Whether a prompt still fits into the session's context. The room after the prompt is
+/// where the answer is generated, so it has to be counted too.
+pub fn fits_in_session_context(tokens: usize) -> bool {
+    tokens.saturating_add(256) <= TRANSLATION_CONTEXT as usize
 }
 
 /// The notice the user gets when the translation model could not use the GPU.
@@ -113,7 +130,7 @@ impl LocalTranslator {
     /// One minimal generation so the backend's status is known before the
     /// first real job: the offload count lands in the logs during the prompt
     /// decode, and `backend_status` then stops being "detecting".
-    pub fn ready(&mut self) -> Result<(), String> {
+    pub fn ready(&self) -> Result<(), String> {
         let system = LlamaChatMessage::new("system".into(), "Reply with one word.".into()).map_err(|e| e.to_string())?;
         let user = LlamaChatMessage::new("user".into(), "Ready?".into()).map_err(|e| e.to_string())?;
         let prompt = self
@@ -136,8 +153,16 @@ impl LocalTranslator {
         // One token: enough to force the backend to place its weights. The
         // offload count was already printed during the prompt decode above.
         let _ = token;
-        self.backend_status = self.candidate_backend;
+        *crate::held(&self.backend_status) = self.candidate_backend;
         Ok(())
+    }
+
+    /// The context the translation worker keeps for the whole session.
+    pub fn new_context(&self) -> Result<LlamaContext<'_>, String> {
+        let params = LlamaContextParams::default()
+            .with_n_ctx(std::num::NonZeroU32::new(TRANSLATION_CONTEXT))
+            .with_n_threads(translation_threads() as i32);
+        self.model.new_context(self.backend, params).map_err(|e| format!("GGUF context: {e}"))
     }
 
     pub fn load(path: &Path) -> Result<LoadedTranslator, String> {
@@ -171,7 +196,7 @@ impl LocalTranslator {
                 });
             }
         };
-        let mut translator = Self::from_model(model, backend, candidate_backend)?;
+        let translator = Self::from_model(model, backend, candidate_backend)?;
         match translator.ready() {
             Ok(()) => Ok(LoadedTranslator { translator, cpu_fallback: None }),
             Err(gpu_error) if retry_warmup_failure => {
@@ -208,7 +233,7 @@ impl LocalTranslator {
             qwen3,
             backend,
             candidate_backend,
-            backend_status: BackendStatus::Detecting,
+            backend_status: Mutex::new(BackendStatus::Detecting),
         })
     }
 
@@ -216,17 +241,18 @@ impl LocalTranslator {
     fn load_on_cpu(path: &Path, backend: &'static LlamaBackend) -> Result<LocalTranslator, String> {
         let (cpu_result, _) = capture_llama(|| LlamaModel::load_from_file(backend, path, &cpu_model_params()));
         let model = cpu_result.map_err(|e| e.to_string())?;
-        let mut translator = Self::from_model(model, backend, BackendStatus::Cpu)?;
+        let translator = Self::from_model(model, backend, BackendStatus::Cpu)?;
         translator.ready()?;
         Ok(translator)
     }
 
     pub fn backend_status(&self) -> BackendStatus {
-        self.backend_status
+        *crate::held(&self.backend_status)
     }
 
     pub fn translate(
-        &mut self,
+        &self,
+        mut ctx: Option<&mut LlamaContext<'_>>,
         text: &str,
         target_language: &str,
         context: &str,
@@ -235,14 +261,14 @@ impl LocalTranslator {
         possible: &[(String, String)],
     ) -> Result<String, String> {
         let output = translate_with_fallback(context, target_is_chinese, |attempt_context, retry| {
-            self.generate(text, target_language, attempt_context, retry, hints, possible)
+            self.generate(&mut ctx, text, target_language, attempt_context, retry, hints, possible)
         })?;
         let output = match judge_translation(&output, &all_terms(hints, possible)) {
             TranslationOutcome::Ready(text) => text,
             TranslationOutcome::NeedsHintlessRetry => {
                 // The model copied the terminology back instead of translating with it.
                 // Ask once more without the hints — they are what it copied.
-                let candidate = self.generate(text, target_language, context, false, &[], possible)?;
+                let candidate = self.generate(&mut ctx, text, target_language, context, false, &[], possible)?;
                 if candidate.is_empty() {
                     return Err("Translation model returned an empty result".into());
                 }
@@ -250,7 +276,7 @@ impl LocalTranslator {
             }
         };
         if target_is_chinese && !context.is_empty() && looks_like_context_leak(text, &output, hints) {
-            if let Ok(candidate) = self.generate(text, target_language, "", false, hints, possible) {
+            if let Ok(candidate) = self.generate(&mut ctx, text, target_language, "", false, hints, possible) {
                 if !candidate.is_empty()
                     && contains_chinese_characters(&candidate)
                     && !looks_like_context_leak(text, &candidate, hints)
@@ -263,7 +289,8 @@ impl LocalTranslator {
     }
 
     fn generate(
-        &mut self,
+        &self,
+        ctx: &mut Option<&mut LlamaContext<'_>>,
         text: &str,
         target_language: &str,
         context: &str,
@@ -290,17 +317,38 @@ impl LocalTranslator {
         }
         let vocab = self.model.vocab();
         let tokens = vocab.tokenize(prompt.as_bytes(), true, true);
+        // The session's context is shared by every sentence, so it has to start empty:
+        // a leftover token from the previous sentence would steer this one.
+        if let Some(session_ctx) = ctx.as_deref_mut() {
+            session_ctx.clear_kv_cache();
+        }
+        // A prompt that fits keeps using the session's context; one that does not gets a
+        // context of its own for this call only, the way every sentence used to get one.
+        if let Some(session_ctx) = ctx.as_deref_mut().filter(|_| fits_in_session_context(tokens.len())) {
+            return self.generate_with_context(session_ctx, &tokens, retry);
+        }
         let ctx_size = tokens.len().saturating_add(256).max(512) as u32;
         let ctx_params =
             LlamaContextParams::default().with_n_ctx(std::num::NonZeroU32::new(ctx_size));
-        let mut ctx = self
+        let mut temporary = self
             .model
             .new_context(self.backend, ctx_params)
             .map_err(|e| format!("GGUF context: {e}"))?;
-        self.backend_status = self.candidate_backend;
+        self.generate_with_context(&mut temporary, &tokens, retry)
+    }
+
+    /// Decodes the prompt and samples the answer in the given context.
+    fn generate_with_context(
+        &self,
+        ctx: &mut LlamaContext<'_>,
+        tokens: &[LlamaToken],
+        retry: bool,
+    ) -> Result<String, String> {
+        *crate::held(&self.backend_status) = self.candidate_backend;
+        let vocab = self.model.vocab();
         let mut batch = LlamaBatch::new(tokens.len().max(1), 1);
         batch
-            .add_sequence(&tokens, 0, false)
+            .add_sequence(tokens, 0, false)
             .map_err(|e| e.to_string())?;
         ctx.decode(&mut batch)
             .map_err(|e| format!("GGUF prompt decode: {e}"))?;
@@ -316,7 +364,7 @@ impl LocalTranslator {
         };
         let mut output = Vec::new();
         for pos in tokens.len()..tokens.len().saturating_add(256) {
-            let token = sampler.sample(&ctx, last_token_index(batch.n_tokens()));
+            let token = sampler.sample(ctx, last_token_index(batch.n_tokens()));
             sampler.accept(token);
             if vocab.is_eog(token) {
                 break;
@@ -454,10 +502,21 @@ fn translate_with_fallback(
 #[cfg(test)]
 mod tests {
     use super::{
-        all_terms, cpu_model_params, judge_translation, last_token_index, looks_like_context_leak,
-        needs_cpu_fallback, strip_terminology_echo, translate_with_fallback, translation_user_text,
-        TranslationOutcome, CPU_FALLBACK_NOTICE,
+        all_terms, cpu_model_params, fits_in_session_context, judge_translation, last_token_index,
+        looks_like_context_leak, needs_cpu_fallback, strip_terminology_echo, translate_with_fallback,
+        translation_threads, translation_user_text, TranslationOutcome, CPU_FALLBACK_NOTICE,
     };
+
+    #[test]
+    fn the_session_context_is_big_enough_for_a_normal_sentence() {
+        assert!(fits_in_session_context(200));
+        assert!(!fits_in_session_context(2_000));
+    }
+
+    #[test]
+    fn the_translation_uses_at_most_eight_threads() {
+        assert!(translation_threads() >= 1 && translation_threads() <= 8);
+    }
 
     #[test]
     fn a_cpu_fallback_is_announced_once() {

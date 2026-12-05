@@ -174,7 +174,9 @@ mod tests {
             let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
             let qwen = repo.join("models/translation/Qwen3-4B-Q4_K_M.gguf");
             let mut translator = LocalTranslator::load(&qwen).unwrap().translator;
-            translator.translate("Hello, world.", "Traditional Chinese", "", true, &[], &[]).unwrap();
+            // macOS keeps the old behaviour: one temporary context per sentence, so the
+            // translation is called without a session context.
+            translator.translate(None, "Hello, world.", "Traditional Chinese", "", true, &[], &[]).unwrap();
             // A native quit can reach C++ finalizers while a Metal model is still live.
             // Exit directly so this child checks that finalization path, not Rust Drop.
             let _translator = translator;

@@ -10,6 +10,7 @@ use crate::{
 };
 use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver as GroupReceiver, RecvTimeoutError, Sender};
+use llama_cpp_2::context::LlamaContext;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -640,9 +641,16 @@ impl LocalSession {
             let translation = if settings.transcribe_only {
                 None
             } else {
-                let translator = translator.as_mut().ok_or("Translation model not loaded")?;
+                let translator = translator.as_ref().ok_or("Translation model not loaded")?;
                 Some(scope.spawn(move || {
-                    Self::translate_loop(app, settings, target_language_name, translator, translation_matcher, translation_rx)
+                    // One context for the whole session: creating one per sentence churns the
+                    // GPU's KV cache and fragments memory. macOS keeps the old behaviour and
+                    // passes None, so every sentence still gets its own temporary context.
+                    #[cfg(windows)]
+                    let mut ctx = Some(translator.new_context()?);
+                    #[cfg(not(windows))]
+                    let mut ctx: Option<&mut LlamaContext<'_>> = None;
+                    Self::translate_loop(app, settings, target_language_name, translator, ctx.as_mut().map(|ctx| &mut *ctx), translation_matcher, translation_rx)
                 }))
             };
             let group_translation_tx = translation.as_ref().map(|_| translation_tx.clone());
@@ -1064,7 +1072,8 @@ impl LocalSession {
         app: &AppHandle,
         settings: &Settings,
         target: &str,
-        translator: &mut LocalTranslator,
+        translator: &LocalTranslator,
+        mut ctx: Option<&mut LlamaContext<'_>>,
         matcher: &GlossaryMatcher,
         jobs: std::sync::mpsc::Receiver<TranslationJob>,
     ) -> Result<(), String> {
@@ -1076,7 +1085,7 @@ impl LocalSession {
             let possible = matcher.possible_terms(&job.text, &context_text).into_iter()
                 .filter(|term| !job.hints.contains(term)).collect::<Vec<_>>();
             let started = Instant::now();
-            let result = translator.translate(&job.text, target, &context_text, target_is_chinese(settings.target_lang.as_str()), &job.hints, &possible);
+            let result = translator.translate(ctx.as_deref_mut(), &job.text, target, &context_text, target_is_chinese(settings.target_lang.as_str()), &job.hints, &possible);
             let backend = translator.backend_status();
             if backend != BackendStatus::Detecting && backend != last_reported {
                 let _ = app.emit(realtime::RAW_EVENT, backend_event("translation", backend));
