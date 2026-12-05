@@ -165,11 +165,12 @@
 
 - 新增 `src-tauri/src/diagnostics.rs`，與既有 `paniclog.rs` 並列：
   - **麵包屑**：在危險的原生呼叫前後寫一行（例如 `llm.decode.start n_ctx=2048 layers=25`、`asr.window engine=sensevoice`、`capture.reconnect attempt=1`）→ 崩潰後看得到最後走到哪一步。
-  - **stderr/stdout 轉向**：啟動時若 `GetConsoleMode(GetStdHandle(STD_ERROR_HANDLE))` 失敗（表示沒有 console）→ 用 `CreateFileW` 開檔 → `_open_osfhandle` + `_dup2(fd, 2)`（自己宣告 UCRT 的 `extern "C"`）把 fd 2（及 fd 1）轉到 `<app data>\native.log`。有 console 時**不**轉向（使用者從命令列啟動仍看得到輸出）。
+  - **stderr/stdout 轉向**：啟動時若 `GetConsoleMode(GetStdHandle(STD_ERROR_HANDLE))` 失敗（表示沒有 console）→ 用 `CreateFileW` 開檔 → `_open_osfhandle` + `_dup2(fd, 2)`（自己宣告 UCRT 的 `extern "C"`）把 fd 2（及 fd 1）轉到 `<app data>\native-stderr.log`。有 console 時**不**轉向（使用者從命令列啟動仍看得到輸出）。
   - 若 `_dup2` / `_open_osfhandle` 連結不到（UCRT 符號），改用 `SetStdHandle` 的簡化版，或整層取消 —— 麵包屑層一定要留。
 - `windows` crate 需要加兩個 feature：`Win32_System_Console`（`GetConsoleMode` / `GetStdHandle`）、`Win32_Storage_FileSystem`（`CreateFileW`）。
 - 檔案規則沿用 `paniclog.rs`：append、512 KB 上限、同一個 app data 目錄。
 - 決定：**不取代 `panic.log`**：Rust panic 仍寫 `panic.log`，原生 abort 寫 `native.log`。
+- 決定（**code review 後的修正**）：麵包屑與原生輸出**分檔** —— `native.log` 只放我們寫的麵包屑（512 KB 到了就截斷重寫），原生 stderr 導向 `native-stderr.log`。理由：同檔時原生輸出（實測 1.6 MB）會把檔案擠過上限，下一條麵包屑就整檔截斷，把要留的證據洗掉；實測過一次：`local models: ready` 那條被截掉、檔案縮到 18 KB。
 
 ### D10. 順手的小修
 

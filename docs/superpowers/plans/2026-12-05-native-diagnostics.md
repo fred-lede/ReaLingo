@@ -4,7 +4,7 @@
 
 **Goal:** 讓原生崩潰（ggml 的 CUDA `GGML_ABORT`、ONNX Runtime 的 C++ throw）在 app 資料目錄留下可讀的 `native.log`，並拔掉兩個會直接殺掉行程的地雷（token 索引下溢、會 panic 的 `expect`）。
 
-**Architecture:** 新增 `src-tauri/src/diagnostics.rs`，與既有 `paniclog.rs` 並列但分工不同：`panic.log` 繼續收 Rust panic（不動它），`native.log` 收「原生崩潰前最後走到哪一步」的麵包屑，並在 Windows GUI 行程（沒有 console）把 fd 1/2 轉向到同一個檔案，讓 ggml / ONNX Runtime 自己寫的 stderr 也有去處。麵包屑核心是一個可單元測試的 `Log` struct（不依賴全域狀態），全域只有一個 `OnceLock` 指向已安裝的 `Log`。
+**Architecture:** 新增 `src-tauri/src/diagnostics.rs`，與既有 `paniclog.rs` 並列但分工不同：`panic.log` 繼續收 Rust panic（不動它），`native.log` 收「原生崩潰前最後走到哪一步」的麵包屑，並在 Windows GUI 行程（沒有 console）把 fd 1/2 轉向到**另一個檔案** `native-stderr.log`，讓 ggml / ONNX Runtime 自己寫的 stderr 也有去處（分檔的理由見 Task 2 與 spec D9：同檔時原生輸出會把檔案擠過 512 KB，下一條麵包屑就整檔截斷，把證據洗掉）。麵包屑核心是一個可單元測試的 `Log` struct（不依賴全域狀態），全域只有一個 `OnceLock` 指向已安裝的 `Log`。
 
 **Tech Stack:** Rust（std、既有 `windows` 0.61 crate 加 feature）、Tauri 2。
 
@@ -24,7 +24,7 @@
 - Rust 單元測試寫在被測模組自己的 `#[cfg(test)] mod tests` 裡；測試名是一句描述行為的英文句子。
 - 臨時檔用 `std::env::temp_dir().join(format!("realingo-…-{}", std::process::id()))`（本專案沒有 `tempfile` dev-dependency）。
 - 倉庫文字檔案一律 **LF** 行尾。
-- `native.log` 的規則與 `panic.log` 一致：append-only、上限 512 KB、逾時先寫一行 `8< --- earlier lines dropped: the log was longer than 512 KB` 再繼續 append。
+- `native.log` 的規則與 `panic.log` 一致：append-only、上限 512 KB、逾時先寫一行 `8< --- earlier lines dropped: the log was longer than 512 KB` 再繼續 append。**（code review 後修正）** 512 KB 的截斷只適用於麵包屑檔；原生 stderr 導向 `native-stderr.log`，不參與截斷。
 - 後端給使用者的訊息一律**英文**（repo 既有慣例，例如 `"audio device did not start within 10s"`）；`panic.log` / `native.log` 的內容也一律英文。
 - **Windows 上只有在這個行程沒有 console 時才轉向 fd**（`GetConsoleMode(GetStdHandle(STD_ERROR_HANDLE))` 失敗才算沒有）；有 console 時不得轉向，使用者從命令列啟動仍要看得到輸出。
 - 測試命令一律 `cargo test --manifest-path src-tauri/Cargo.toml <filter>`（Windows 不需要 `SDKROOT`；macOS 需要 `SDKROOT=$(xcrun --show-sdk-path)`）。
@@ -125,8 +125,9 @@ git commit -m "feat(diagnostics): a native log for crashes that never reach the 
 - Produces:
   - `pub fn install(dir: PathBuf)` — 建立全域 `Log`（`OnceLock<Log>`）、呼叫 `redirect_standard_streams(&dir)`；**兩個步驟任何一個失敗都不得 panic**（`dir` 建不起來、檔案開不起來都不能讓 app 起不來）
   - `pub fn note(message: &str)` — 全域麵包屑；尚未 `install` 時**什麼都不做**（不 panic、不寫檔）
-  - `#[cfg(windows)] fn redirect_standard_streams(dir: &Path) -> std::io::Result<()>`（private）
-  - `#[cfg(not(windows))] fn redirect_standard_streams(_dir: &Path) -> std::io::Result<()>`（private；回 `Ok(())`，macOS 的 GUI 行程本來就把 stderr 寫到系統 log）
+  - `#[cfg(windows)] fn redirect_standard_streams(dir: &Path) -> std::io::Result<Option<PathBuf>>`（private；`Ok(Some(path))` = 已導向到 `path`，`Ok(None)` = 有 console、保持原樣）
+  - `#[cfg(not(windows))] fn redirect_standard_streams(_dir: &Path) -> std::io::Result<Option<PathBuf>>`（private；回 `Ok(None)`，macOS 的 GUI 行程本來就把 stderr 寫到系統 log）
+  - `pub const NATIVE_FILE: &str = "native-stderr.log";` 與 `fn stderr_path(dir: &Path) -> PathBuf`（**code review 後加的修正**：原生 stderr 與麵包屑分檔，否則原生輸出會把共用檔案擠過 512 KB，下一條麵包屑整檔截斷就洗掉證據）
 
 **背景（實作者必須知道的事實）：**
 - Windows 的 GUI 行程（`.exe` 沒有 console）本來就沒有 fd 1/2 → ggml 的 `GGML_ABORT` 訊息（`ggml/src/ggml.c:253-273` 的 `fprintf(stderr, …)`）會直接消失。
@@ -174,14 +175,14 @@ Expected: FAIL（`installed()` / `note()` 尚未定義）。
 - [ ] **Step 5: 實作 `install`、全域 `note`、Windows 轉向**
 
 - `static LOG: OnceLock<Log> = OnceLock::new();`
-- `pub fn install(dir: PathBuf) { let _ = redirect_standard_streams(&dir); let _ = LOG.set(Log::new(dir)); }`
-  - 順序：**先**轉向 fd，**再**設全域 → 轉向之後 `note` 的輸出也會落到同一個檔案。
+- `pub fn install(dir: PathBuf) { ... }` → 先 `let redirect = redirect_standard_streams(&dir);`，再 `LOG.set(Log::new(dir))`，然後寫兩條麵包屑：安裝位置 + 導向結果（`native stdout and stderr: <path>` / `… stay on the console` / `… were not redirected: {error}`）。
+  - 順序：**先**轉向 fd，**再**設全域 → 轉向之後 `note` 的輸出也有地方落（但兩者的檔案不同）。
   - `LOG.set` 回傳 `Err` 代表已經安裝過 → 忽略（重複 install 不是錯誤）。
 - `pub fn note(message: &str) { if let Some(log) = LOG.get() { log.note(message); } }`
 - `pub fn installed() -> bool { LOG.get().is_some() }`
-- `#[cfg(windows)] fn redirect_standard_streams(dir: &Path) -> std::io::Result<()>`：
-  1. `let mut mode = 0u32; unsafe { GetConsoleMode(GetStdHandle(STD_ERROR_HANDLE), &mut mode) }.ok()?;` → **成功就代表有 console → 直接回 `Ok(())`，不做任何事**。
-  2. `let path = dir.join(FILE);` 建立目錄（`create_dir_all`）。
+- `#[cfg(windows)] fn redirect_standard_streams(dir: &Path) -> std::io::Result<Option<PathBuf>>`：
+  1. `let mut mode = 0u32; unsafe { GetConsoleMode(GetStdHandle(STD_ERROR_HANDLE), &mut mode) }.ok()?;` → **成功就代表有 console → 直接回 `Ok(None)`，不做任何事**。
+  2. `let path = stderr_path(dir);`（= `<dir>\native-stderr.log`）建立目錄（`create_dir_all`）。
   3. `CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, None)`。
   4. 轉成 C runtime 的 fd：`extern "C" { fn _open_osfhandle(osfhandle: isize, flags: i32) -> i32; fn _dup2(fd1: i32, fd2: i32) -> i32; }`（宣告時用 `#[link(name = "ucrt")]`），呼叫 `_open_osfhandle(handle.0 as isize, 0x0008 | 0x8000)`（`_O_APPEND | _O_BINARY`）。
   5. `_dup2(fd, 2)` 與 `_dup2(fd, 1)`（stderr 與 stdout 都指向同一個 append handle）。

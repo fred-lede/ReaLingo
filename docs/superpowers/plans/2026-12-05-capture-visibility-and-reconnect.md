@@ -225,7 +225,7 @@ git commit -m "fix(audio): the Windows system capture reconnects when the device
 - Consumes: Task 1 的 `on_error`、Task 2 的 `reconnect_delays()`（在 `audio/mod.rs`，`wasapi.rs` 與本 task 共用同一份）
 - Produces:
   - `fn default_output_id() -> Option<String>`（private；`default_device_id(true)` 的結果，即 `sys|<id>` 形式的預設輸出 id）
-  - `fn next_device_after_loss(current: &str, default: Option<&str>) -> Option<String>`（private；回傳新的預設輸出 id，若沒有預設輸出或與 `current` 相同則回 `None`）
+  - `fn retry_target(current: &str, default: Option<&str>) -> Option<String>`（private；回傳下一次要開的裝置 id。**修正（code review 後）**：原先叫 `next_device_after_loss`，且「新的預設輸出與 `current` 相同」時回 `None`）
 
 **背景（實作者必須知道的事實）：**
 - 常見情況（只擷取系統聲音、沒開朗讀，或選的不是預設輸出）走的是 **cpal loopback**，不是 WASAPI 那條 → Task 2 的重連對它沒有作用。
@@ -237,27 +237,29 @@ git commit -m "fix(audio): the Windows system capture reconnects when the device
 
 在 `src-tauri/src/audio/mod.rs` 的 `#[cfg(test)] mod tests` 裡加：
 
-- `a_lost_output_device_is_replaced_by_the_new_default`：用一個假的「目前裝置 id」與一個假的「新的預設輸出 id」測 `next_device_after_loss` 的判斷邏輯 → **因為它要真的去問 cpal，測試要靠注入**：把 `next_device_after_loss` 寫成 `fn next_device_after_loss(current: &str, default: Option<&str>) -> Option<String>`（純函式，呼叫端自己去取 `default_device_id(true)`）→ 測試：`next_device_after_loss("sys|old", Some("sys|new"))` 回 `Some("sys|new")`；`next_device_after_loss("sys|old", Some("sys|old"))` 回 `None`；`next_device_after_loss("sys|old", None)` 回 `None`。
-- `a_microphone_is_never_replaced`：`next_device_after_loss("mic|headset", Some("sys|new"))` 回 `None`（麥克風被拔不重連）。
+- `a_lost_output_device_is_replaced_by_the_new_default`：用一個假的「目前裝置 id」與一個假的「新的預設輸出 id」測 `retry_target` 的判斷邏輯 → **因為它要真的去問 cpal，測試要靠注入**：把 `retry_target` 寫成 `fn retry_target(current: &str, default: Option<&str>) -> Option<String>`（純函式，呼叫端自己去取 `default_device_id(true)`）→ 測試：`retry_target("sys|old", Some("sys|new"))` 回 `Some("sys|new")`。
+- `a_dead_output_that_is_still_the_default_is_reopened`（**code review 後加的修正**）：`retry_target("sys|old", Some("sys|old"))` 與 `retry_target("sys|old", None)` 都要回 `Some("sys|old")`。原本這裡回 `None`，等於「裝置還在但壞掉」時一次都不重試；而 cpal 0.17.3 把 `AUDCLNT_E_DEVICE_INVALIDATED` 與 `AUDCLNT_E_DEVICE_IN_USE` 都映成 `StreamError::DeviceNotAvailable`，所以被獨佔Grab或一時的端點故障會永久讓系統音失聲。
+- `a_microphone_is_never_replaced`：`retry_target("mic|headset", Some("sys|new"))` 回 `None`（麥克風被拔不重連）。
 
 - [ ] **Step 2: 跑測試確認失敗**
 
 ```bash
-cd src-tauri && cargo test --manifest-path src-tauri/Cargo.toml next_device_after_loss 2>&1 | tail -20
+cd src-tauri && cargo test --manifest-path src-tauri/Cargo.toml retry_target 2>&1 | tail -20
 ```
 Expected: FAIL（函式尚未定義）。
 
 - [ ] **Step 3: 實作純函式**
 
 ```rust
-/// The device to capture after the one we had is gone. Only the system path follows the
-/// default output; a microphone that was unplugged is simply gone.
-fn next_device_after_loss(current: &str, default: Option<&str>) -> Option<String> {
+/// The endpoint to open after the one we had stopped working. Only the system path follows the
+/// default output; a microphone that was unplugged is simply gone. When the default is still the
+/// device that died we reopen that same endpoint - cpal reports both an invalidated endpoint and
+/// an endpoint that someone else grabbed as `DeviceNotAvailable`, and either can recover.
+fn retry_target(current: &str, default: Option<&str>) -> Option<String> {
+    if !cfg!(windows) { return None; }
     let (kind, _) = current.split_once(SEP)?;
     if kind != SYS { return None; }
-    let default = default?;
-    if default == current { return None; }
-    Some(default.to_string())
+    Some(default.unwrap_or(current).to_string())
 }
 ```
 

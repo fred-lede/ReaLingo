@@ -12,8 +12,13 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-/// The file inside the app's data directory.
+/// The file inside the app's data directory that holds the app's own notes.
 pub const FILE: &str = "native.log";
+
+/// Where the native libraries' stdout and stderr go. It has to be a different file from
+/// `FILE`: the notes file starts over when it grows past its limit, and the redirected stream
+/// is exactly the evidence that limit must not be allowed to delete.
+pub const NATIVE_FILE: &str = "native-stderr.log";
 
 /// Longer than any honest session produces, short enough to open in a text editor.
 const MAX_BYTES: u64 = 512 * 1024;
@@ -35,12 +40,17 @@ pub fn install(dir: PathBuf) {
     if installed() {
         return;
     }
-    // Redirect first: after this, even our own notes reach the same file.
-    let _ = redirect_standard_streams(&dir);
+    // Redirect first: the note below has to say what the redirect did.
+    let redirect = redirect_standard_streams(&dir);
     // A second install is not an error; the first one already chose the place.
-    let _ = LOG.set(Log::new(dir));
+    let _ = LOG.set(Log::new(dir.clone()));
     if let Some(log) = LOG.get() {
         note(&format!("diagnostics installed: {}", log.path().display()));
+        match redirect {
+            Ok(Some(path)) => note(&format!("native stdout and stderr: {}", path.display())),
+            Ok(None) => note("native stdout and stderr stay on the console"),
+            Err(error) => note(&format!("native stdout and stderr were not redirected: {error}")),
+        }
     }
 }
 
@@ -58,13 +68,14 @@ pub fn installed() -> bool {
 
 /// On other platforms the GUI process already writes its stderr to the system log.
 #[cfg(not(windows))]
-fn redirect_standard_streams(_dir: &Path) -> std::io::Result<()> {
-    Ok(())
+fn redirect_standard_streams(_dir: &Path) -> std::io::Result<Option<PathBuf>> {
+    Ok(None)
 }
 
-/// Send stdout and stderr to the log file, but only when there is no console to send them to.
+/// Send stdout and stderr to a file of their own, but only when there is no console to send
+/// them to. Returns where they went, or `None` when a console kept them.
 #[cfg(windows)]
-fn redirect_standard_streams(dir: &Path) -> std::io::Result<()> {
+fn redirect_standard_streams(dir: &Path) -> std::io::Result<Option<PathBuf>> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
@@ -79,12 +90,12 @@ fn redirect_standard_streams(dir: &Path) -> std::io::Result<()> {
     if let Ok(stderr) = unsafe { GetStdHandle(STD_ERROR_HANDLE) } {
         let mut mode = CONSOLE_MODE(0);
         if unsafe { GetConsoleMode(stderr, &mut mode) }.is_ok() {
-            return Ok(());
+            return Ok(None);
         }
     }
 
     std::fs::create_dir_all(dir)?;
-    let path = dir.join(FILE);
+    let path = stderr_path(dir);
     let wide: Vec<u16> = OsStr::new(&path).encode_wide().chain(std::iter::once(0)).collect();
     let handle = unsafe {
         CreateFileW(
@@ -109,7 +120,15 @@ fn redirect_standard_streams(dir: &Path) -> std::io::Result<()> {
     if unsafe { _dup2(fd, 2) } < 0 || unsafe { _dup2(fd, 1) } < 0 {
         return Err(std::io::Error::last_os_error());
     }
-    Ok(())
+    Ok(Some(path))
+}
+
+/// The file the native libraries' stdout and stderr are sent to. Never the notes file: that
+/// one is started over when it grows too long, and the native stream is the evidence the
+/// redirect exists to keep.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn stderr_path(dir: &Path) -> PathBuf {
+    dir.join(NATIVE_FILE)
 }
 
 #[cfg(windows)]
@@ -119,7 +138,8 @@ const _O_BINARY: i32 = 0x8000;
 
 #[cfg(windows)]
 #[link(name = "ucrt")]
-extern "system" {
+// cdecl: `extern "system"` would only happen to work because this target has one ABI.
+extern "C" {
     fn _open_osfhandle(osfhandle: isize, flags: i32) -> i32;
     fn _dup2(fd1: i32, fd2: i32) -> i32;
 }
@@ -226,6 +246,16 @@ mod tests {
         log.note("x");
         assert_eq!(std::fs::read_to_string(&not_a_dir).unwrap(), "not a directory");
         std::fs::remove_dir_all(d).ok();
+    }
+
+    /// The native stream and the notes must never share a file: the notes file is started over
+    /// when it grows past its limit, and the redirected output is exactly the evidence that
+    /// limit must not be able to delete.
+    #[test]
+    fn the_native_output_and_the_notes_have_their_own_files() {
+        let d = dir("two-files");
+        assert_eq!(stderr_path(&d).file_name().unwrap(), NATIVE_FILE);
+        assert_ne!(Log::new(d.clone()).path(), stderr_path(&d));
     }
 
     /// The log only helps if the app compiles it in.
