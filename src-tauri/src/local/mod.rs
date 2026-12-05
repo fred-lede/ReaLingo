@@ -89,10 +89,11 @@ impl LocalModelCache {
         (Some(models.asr.backend_status()), models.translator.as_ref().map(|t| t.backend_status()))
     }
 
-    pub fn models_mut(&mut self) -> &mut LocalModels {
-        self.models
-            .as_mut()
-            .expect("models loaded before local session")
+    /// The loaded models. An error instead of a panic: a panic here would
+    /// poison the model mutex, so every later attempt to start a session
+    /// would panic as well and no session could ever run again.
+    pub fn models_mut(&mut self) -> Result<&mut LocalModels, String> {
+        self.models.as_mut().ok_or_else(|| "models are not loaded".to_string())
     }
 
     pub fn clear(&mut self) {
@@ -106,6 +107,17 @@ impl AsrBackend {
     /// falling back to whichever model path is filled in.
     pub fn from_settings(settings: &crate::config::Settings) -> Self {
         settings.asr_backend()
+    }
+}
+
+#[cfg(test)]
+mod model_cache_tests {
+    use super::LocalModelCache;
+
+    #[test]
+    fn asking_for_the_models_before_they_are_loaded_is_an_error_not_a_panic() {
+        let mut cache = LocalModelCache::default();
+        assert_eq!(cache.models_mut().err(), Some("models are not loaded".to_string()));
     }
 }
 
@@ -123,12 +135,12 @@ mod tests {
         let whisper = repo.join("models/whisper/ggml-small.en-q8_0.bin");
         let mut cache = LocalModelCache::default();
         cache.load_for(AsrBackend::Whisper, &whisper, None).unwrap();
-        assert!(cache.models_mut().translator.is_none());
+        assert!(cache.models_mut().unwrap().translator.is_none());
         let missing = repo.join("models/translation/missing.gguf");
         cache.load_for(AsrBackend::Whisper, &whisper, Some(&missing)).unwrap_err();
         let qwen = repo.join("models/translation/Qwen3-4B-Q4_K_M.gguf");
         cache.load_for(AsrBackend::Whisper, &whisper, Some(&qwen)).unwrap();
-        assert!(cache.models_mut().translator.is_some());
+        assert!(cache.models_mut().unwrap().translator.is_some());
     }
 
     #[test]

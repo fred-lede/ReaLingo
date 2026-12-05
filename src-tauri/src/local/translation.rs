@@ -83,6 +83,13 @@ pub struct LocalTranslator {
     backend_status: BackendStatus,
 }
 
+/// The index the sampler reads for the last token of a batch. An empty batch
+/// would underflow to `usize::MAX` in a release build, and that index goes
+/// straight into the C sampler as an out-of-bounds read.
+fn last_token_index(token_count: i32) -> i32 {
+    (token_count - 1).max(0)
+}
+
 impl LocalTranslator {
     /// One minimal generation so the backend's status is known before the
     /// first real job: the offload count lands in the logs during the prompt
@@ -106,7 +113,7 @@ impl LocalTranslator {
         batch.add_sequence(&tokens, 0, false).map_err(|e| e.to_string())?;
         ctx.decode(&mut batch).map_err(|e| format!("GGUF prompt decode: {e}"))?;
         let token = LlamaSampler::chain_simple([LlamaSampler::greedy()])
-            .sample(&ctx, batch.n_tokens() - 1);
+            .sample(&ctx, last_token_index(batch.n_tokens()));
         // One token: enough to force the backend to place its weights. The
         // offload count was already printed during the prompt decode above.
         let _ = token;
@@ -249,7 +256,7 @@ impl LocalTranslator {
         };
         let mut output = Vec::new();
         for pos in tokens.len()..tokens.len().saturating_add(256) {
-            let token = sampler.sample(&ctx, batch.n_tokens() - 1);
+            let token = sampler.sample(&ctx, last_token_index(batch.n_tokens()));
             sampler.accept(token);
             if vocab.is_eog(token) {
                 break;
@@ -387,9 +394,20 @@ fn translate_with_fallback(
 #[cfg(test)]
 mod tests {
     use super::{
-        all_terms, cpu_model_params, judge_translation, looks_like_context_leak,
+        all_terms, cpu_model_params, judge_translation, last_token_index, looks_like_context_leak,
         strip_terminology_echo, translate_with_fallback, translation_user_text, TranslationOutcome,
     };
+
+    #[test]
+    fn the_last_token_index_of_an_empty_batch_is_zero() {
+        assert_eq!(last_token_index(0), 0);
+    }
+
+    #[test]
+    fn the_last_token_index_of_a_real_batch_is_one_less() {
+        assert_eq!(last_token_index(1), 0);
+        assert_eq!(last_token_index(33), 32);
+    }
 
     #[test]
     fn strips_a_terminology_line_the_model_echoed_back() {

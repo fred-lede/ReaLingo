@@ -616,16 +616,19 @@ async fn start_stream(
         tauri::async_runtime::spawn_blocking(move || {
             let result = {
                 let mut models = models.lock().unwrap();
-                local::LocalSession::run(
-                    &app,
-                    &settings,
-                    &target_language_name,
-                    live_capture,
-                    dual,
-                    rx,
-                    &stop,
-                    models.models_mut(),
-                )
+                match models.models_mut() {
+                    Ok(models) => local::LocalSession::run(
+                        &app,
+                        &settings,
+                        &target_language_name,
+                        live_capture,
+                        dual,
+                        rx,
+                        &stop,
+                        models,
+                    ),
+                    Err(error) => Err(error),
+                }
             };
             if let Err(error) = result {
                 realtime::note(&app, "error", error);
