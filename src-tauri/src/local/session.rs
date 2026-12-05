@@ -880,9 +880,9 @@ impl LocalSession {
         // A line measured as a whole is labelled here, when its last part has arrived: one
         // voice per line on screen, and the library keeps the whole line's audio for a crop.
         let turn = speaker.and_then(|shared| {
-            let mut ctx = shared.lock().unwrap();
+            let mut ctx = crate::held(shared);
             let SpeakerCtx { engine, roster } = &mut *ctx;
-            let mut table = segment_table.lock().unwrap();
+            let mut table = crate::held(segment_table);
             turn_label(
                 group.audio.as_deref(),
                 |samples| engine.label(samples, roster),
@@ -952,7 +952,7 @@ impl LocalSession {
         // meaning it has for single-source audio and a far-end voice leaking into the
         // microphone cannot become a second person in the room.
         let (voiceprint, side) = label_source(
-            &sides.lock().unwrap(),
+            &crate::held(sides),
             heard,
             window.offset_ms as u64,
             window_end_ms as u64,
@@ -971,13 +971,13 @@ impl LocalSession {
             speaker.map(|shared| {
                 // One guard for both: the engine needs it mutably, the library is read
                 // through the same borrow, and the two fields never fight over it.
-                let mut ctx = shared.lock().unwrap();
+                let mut ctx = crate::held(shared);
                 let SpeakerCtx { engine, roster } = &mut *ctx;
                 let name = engine.label(&voiceprint, roster);
                 // Keep the window's audio under an id so the name on screen can be
                 // assigned or cropped later. `now_ms` is this window's own end: the
                 // age rule drops late arrivals, and local windows are never late.
-                let segment_id = segment_table.lock().unwrap().push(
+                let segment_id = crate::held(segment_table).push(
                     &name,
                     window.offset_ms as u64,
                     window_end_ms as u64,

@@ -48,7 +48,7 @@ impl Player {
                 Err(e) => return drop(ready_tx.send(Err(e.to_string()))),
             };
             let _ = ready_tx.send(Ok(rate));
-            while !(done.load(Ordering::Relaxed) && q.lock().unwrap().is_empty()) {
+            while !(done.load(Ordering::Relaxed) && crate::held(&q).is_empty()) {
                 std::thread::sleep(Duration::from_millis(100));
             }
             // Let the device drain its own buffer before the stream goes away.
@@ -92,7 +92,7 @@ impl Player {
     /// a preview that is stopped, or replaced by the next one, must not keep playing underneath.
     pub fn cancel(&mut self) {
         self.closed.store(true, Ordering::Relaxed);
-        self.queue.lock().unwrap().clear();
+        crate::held(&self.queue).clear();
     }
 }
 
@@ -167,7 +167,7 @@ fn build(queue: Arc<Mutex<VecDeque<f32>>>, output: &str) -> Result<(cpal::Stream
     let stream = device.build_output_stream::<f32, _, _>(
         &config,
         move |out: &mut [f32], _| {
-            let mut q = queue.lock().unwrap();
+            let mut q = crate::held(&queue);
             for frame in out.chunks_mut(channels) {
                 // Mono to every channel; silence once the queue runs dry.
                 frame.fill(q.pop_front().unwrap_or(0.0));

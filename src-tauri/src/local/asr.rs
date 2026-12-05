@@ -129,7 +129,7 @@ impl WhisperEngine {
         let (result, evidence) = capture_whisper(|| self.context.create_state());
         let mut state = result.map_err(|e| format!("Whisper probe state: {e}"))?;
         let lines: Vec<_> = evidence.iter().map(String::as_str).collect();
-        *self.backend.lock().unwrap() = classify_whisper(&lines, self.forced_cpu);
+        *crate::held(&self.backend) = classify_whisper(&lines, self.forced_cpu);
         state.full(params, &silence).map_err(|e| format!("Whisper warm-up failed: {e}"))?;
         Ok(())
     }
@@ -155,7 +155,7 @@ impl WhisperEngine {
         let (state, evidence) = capture_whisper(|| self.context.create_state());
         let mut state = state.map_err(|e| format!("Whisper state: {e}"))?;
         let lines: Vec<_> = evidence.iter().map(String::as_str).collect();
-        *self.backend.lock().unwrap() = classify_whisper(&lines, self.forced_cpu);
+        *crate::held(&self.backend) = classify_whisper(&lines, self.forced_cpu);
         let mut params = self.probe_params();
         params.set_language(language);
         params.set_token_timestamps(clip_after_ms.is_some());
@@ -203,7 +203,7 @@ impl WhisperEngine {
 
 impl AsrEngine for WhisperEngine {
     fn backend_status(&self) -> BackendStatus {
-        *self.backend.lock().unwrap()
+        *crate::held(&self.backend)
     }
 
     fn transcribe_samples(

@@ -395,13 +395,13 @@ fn local_paths(source: &Source, mode: ExecutionMode) -> bool {
     }
 }
 
-/// A mutex whose holder panicked is poisoned, and `unwrap` on it aborts the whole app. For the
-/// state a session *replaces or tears down* that is the worst possible answer: one bad stretch
-/// of audio would leave an app that cannot start or stop a session until it is quit. The value
-/// behind such a lock is either about to be overwritten or about to be released, so take it.
-/// Reads of live state keep `unwrap`/`map_err` - a poisoned value read as if it were sound is a
-/// different bug, and `session_health` already reports it instead of hiding it.
-fn held<T>(cell: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+/// Takes a lock and tolerates a poisoned one.
+///
+/// A poisoned lock means some thread panicked while holding it; the data inside is still
+/// valid, so reading it is better than turning one panic into "every later call panics".
+/// Use this for every lock whose contents are plain data. Only reach for `lock().unwrap()`
+/// in a test that is *creating* a poisoned lock.
+pub(crate) fn held<T>(cell: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     cell.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
@@ -431,7 +431,7 @@ mod capture_error_tests {
 #[cfg(test)]
 mod state_lock_tests {
     use super::held;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     /// The crash shape this exists for: a thread panics holding the lock, the lock is poisoned,
     /// and the next command must still be able to clean up.
@@ -448,6 +448,25 @@ mod state_lock_tests {
         assert_eq!(*held(&cell), "first session and then the thread died");
         *held(&cell) = "next session".to_string();
         assert_eq!(*cell.lock().unwrap_or_else(|e| e.into_inner()), "next session");
+    }
+
+    /// A poisoned lock still holds valid data, so reading it must not turn one panic into
+    /// "every later call panics".
+    #[test]
+    fn a_lock_left_by_a_panicking_thread_can_still_be_read() {
+        let cell = Arc::new(Mutex::new(0i32));
+        let worker = cell.clone();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let handle = std::thread::spawn(move || {
+                let mut value = worker.lock().unwrap();
+                *value = 42;
+                panic!("the thread died holding the lock");
+            });
+            let _ = handle.join();
+        }));
+        assert!(panicked.is_ok(), "the panic happens in the other thread");
+        assert!(cell.is_poisoned(), "and the lock really is poisoned");
+        assert_eq!(*held(&cell), 42, "the value written before the panic is still there");
     }
 }
 

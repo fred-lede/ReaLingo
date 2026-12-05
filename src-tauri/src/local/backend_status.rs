@@ -149,21 +149,23 @@ unsafe extern "C" fn llama_callback(_level: llama_cpp_sys_2::ggml_log_level, tex
 pub fn capture_whisper<T>(work: impl FnOnce() -> T) -> (T, Vec<String>) {
     static INSTALL: Once = Once::new();
     INSTALL.call_once(|| unsafe { whisper_rs::set_log_callback(Some(whisper_callback), std::ptr::null_mut()) });
-    let _lock = WHISPER_CAPTURE_LOCK.lock().unwrap();
-    WHISPER_LINES.lock().unwrap().clear();
+    let _lock = crate::held(&WHISPER_CAPTURE_LOCK);
+    crate::held(&WHISPER_LINES).clear();
     WHISPER_ACTIVE.store(true, Ordering::Release);
     let result = work();
     WHISPER_ACTIVE.store(false, Ordering::Release);
-    (result, std::mem::take(&mut *WHISPER_LINES.lock().unwrap()))
+    let mut lines = crate::held(&WHISPER_LINES);
+    (result, std::mem::take(&mut *lines))
 }
 
 pub fn capture_llama<T>(work: impl FnOnce() -> T) -> (T, Vec<String>) {
     static INSTALL: Once = Once::new();
     INSTALL.call_once(|| unsafe { llama_cpp_sys_2::llama_log_set(Some(llama_callback), std::ptr::null_mut()) });
-    let _lock = LLAMA_CAPTURE_LOCK.lock().unwrap();
-    LLAMA_LINES.lock().unwrap().clear();
+    let _lock = crate::held(&LLAMA_CAPTURE_LOCK);
+    crate::held(&LLAMA_LINES).clear();
     LLAMA_ACTIVE.store(true, Ordering::Release);
     let result = work();
     LLAMA_ACTIVE.store(false, Ordering::Release);
-    (result, std::mem::take(&mut *LLAMA_LINES.lock().unwrap()))
+    let mut lines = crate::held(&LLAMA_LINES);
+    (result, std::mem::take(&mut *lines))
 }

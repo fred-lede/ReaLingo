@@ -118,7 +118,7 @@ fn listen(app: &AppHandle, settings: &Settings, rx: Receiver<SpkChunk>, stop: Ar
             .lock()
             .map(|mut table| table.push(&label, window_start, end_ms, heard.clone(), end_ms))
             .unwrap_or(0);
-        let side = window_side(&state.sides.lock().unwrap(), window_start, end_ms);
+        let side = window_side(&crate::held(&state.sides), window_start, end_ms);
         if let Ok(mut labels) = state.cloud_labels.lock() {
             labels.push(SpeakerLabel { start_ms: window_start, end_ms, label, segment_id, side });
             if labels.len() > MAX_LABELS {
