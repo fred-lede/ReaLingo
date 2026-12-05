@@ -48,6 +48,10 @@ pub struct AppState {
     health: Mutex<SessionHealth>,
     #[cfg(any(target_os = "macos", windows))]
     local_models: Arc<Mutex<local::LocalModelCache>>,
+    /// Whether a local session thread is running. The models lock is held for the whole
+    /// session, so a second start has to be able to tell "the previous session is still
+    /// shutting down" from "a model is being loaded right now".
+    session_active: Arc<AtomicBool>,
     /// The labelled windows of the running session, newest last. Not platform-gated: the
     /// commands that read it compile everywhere, they just have nothing to read on a
     /// platform that never labels anything.
@@ -318,11 +322,16 @@ async fn load_local_models(app: AppHandle, state: State<'_, AppState>, settings:
     let backend = crate::local::AsrBackend::from_settings(&settings);
     let asr_path = PathBuf::from(&settings.asr_model_path());
     let translation_path = (!settings.transcribe_only).then(|| PathBuf::from(&settings.translation_model_path));
+    // A session holds the models lock for its whole run. Preloading behind one would wait for
+    // the session to end, so the preload is refused instead.
+    if let Some(message) = session_busy_error(&state) {
+        return Err(message);
+    }
     tauri::async_runtime::spawn_blocking(move || {
         // The frontend swallows a failed preload, so the reason a local session
         // would not start has to be somewhere the user can read after the fact.
         crate::diagnostics::note("local models: waiting for the model cache");
-        let mut cache = models.lock().unwrap();
+        let mut cache = lock_models_wait(models.as_ref());
         crate::diagnostics::note("local models: loading");
         let result = cache.load_for(backend, &asr_path, translation_path.as_deref());
         match &result {
@@ -405,6 +414,59 @@ pub(crate) fn held<T>(cell: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     cell.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// What the user is told when the models lock is still held by the session that is shutting
+/// down. The wait is bounded, so this is a sentence rather than a freeze.
+const SESSION_BUSY: &str = "The previous translation session is still shutting down; please try again in a moment";
+
+/// The models lock, waiting as long as it takes. A model load takes as long as it takes, and
+/// it runs on a blocking thread, so waiting here does not freeze the window.
+fn lock_models_wait<'a, T>(cell: &'a Mutex<T>) -> std::sync::MutexGuard<'a, T> {
+    held(cell)
+}
+
+/// The models lock with a deadline. The only thing that holds it for a long time is a session
+/// that is still shutting down, and that must not freeze the window.
+fn lock_models<'a, T>(
+    cell: &'a Mutex<T>,
+    timeout: Duration,
+) -> Result<std::sync::MutexGuard<'a, T>, String> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match cell.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(SESSION_BUSY.to_string());
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+}
+
+/// Whether a session is still running. A start that finds one is refused instead of waiting
+/// for the models lock the session is holding.
+fn session_busy_error(state: &AppState) -> Option<String> {
+    if state.session_active.load(Ordering::SeqCst) {
+        Some(SESSION_BUSY.to_string())
+    } else {
+        None
+    }
+}
+
+/// Clears the "a session is running" flag when it goes out of scope. A session thread that
+/// panics would otherwise leave the flag up forever and every later start would be refused.
+#[cfg(any(target_os = "macos", windows))]
+struct SessionFlag(Arc<AtomicBool>);
+
+#[cfg(any(target_os = "macos", windows))]
+impl Drop for SessionFlag {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 /// A dead microphone ends the session: there is nothing left to transcribe. A dead system path
 /// only means the other side of the call went quiet, so the session keeps going with a warning.
 fn capture_error_note(side: Option<audio::mix::Side>) -> &'static str {
@@ -430,7 +492,7 @@ mod capture_error_tests {
 
 #[cfg(test)]
 mod state_lock_tests {
-    use super::held;
+    use super::{held, lock_models, lock_models_wait, session_busy_error, AppState, SESSION_BUSY};
     use std::sync::{Arc, Mutex};
 
     /// The crash shape this exists for: a thread panics holding the lock, the lock is poisoned,
@@ -468,6 +530,77 @@ mod state_lock_tests {
         assert!(cell.is_poisoned(), "and the lock really is poisoned");
         assert_eq!(*held(&cell), 42, "the value written before the panic is still there");
     }
+
+    /// The models lock is held for the whole session, so a start that finds it busy has to say
+    /// so instead of waiting forever.
+    #[test]
+    fn lock_models_times_out_instead_of_blocking_forever() {
+        let cell = Arc::new(Mutex::new(0i32));
+        let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let worker_cell = cell.clone();
+        let worker_ready = ready.clone();
+        let worker = std::thread::spawn(move || {
+            let _guard = worker_cell.lock().unwrap();
+            worker_ready.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = release_rx.recv();
+        });
+        while !ready.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let started = std::time::Instant::now();
+        let result = lock_models(&cell, std::time::Duration::from_millis(100));
+        let waited = started.elapsed();
+        drop(release_tx);
+        worker.join().unwrap();
+        assert!(result.is_err(), "the other thread holds the lock");
+        assert!(waited < std::time::Duration::from_secs(2), "the wait was bounded");
+    }
+
+    /// A poisoned models lock must not turn every later start into a panic.
+    #[test]
+    fn lock_models_takes_over_a_poisoned_lock() {
+        let cell = Arc::new(Mutex::new(0i32));
+        let worker = cell.clone();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let handle = std::thread::spawn(move || {
+                let _guard = worker.lock().unwrap();
+                panic!("the session thread died holding the lock");
+            });
+            let _ = handle.join();
+        }));
+        assert!(panicked.is_ok(), "the panic happens in the other thread");
+        assert!(cell.is_poisoned(), "and the lock really is poisoned");
+        let guard = lock_models(&cell, std::time::Duration::from_millis(100))
+            .expect("a poisoned lock must be taken over, not panic");
+        drop(guard);
+    }
+
+    /// Loading a model is allowed to take as long as it takes, even on a poisoned lock.
+    #[test]
+    fn lock_models_wait_gets_the_lock_even_when_it_is_poisoned() {
+        let cell = Arc::new(Mutex::new(0i32));
+        let worker = cell.clone();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let handle = std::thread::spawn(move || {
+                let _guard = worker.lock().unwrap();
+                panic!("the session thread died holding the lock");
+            });
+            let _ = handle.join();
+        }));
+        assert!(panicked.is_ok(), "the panic happens in the other thread");
+        assert!(cell.is_poisoned(), "and the lock really is poisoned");
+        drop(lock_models_wait(&cell));
+    }
+
+    /// The second start has to be told that the previous session is still shutting down.
+    #[test]
+    fn a_second_start_is_refused_while_a_session_is_still_running() {
+        let state = AppState::default();
+        assert!(session_busy_error(&state).is_none(), "nothing is running yet");
+        state.session_active.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(session_busy_error(&state), Some(SESSION_BUSY.to_string()));
+    }
 }
 
 #[tauri::command]
@@ -479,6 +612,11 @@ async fn start_stream(
     target_language_name: String,
 ) -> Result<(), String> {
     halt(&state);
+    // The previous session may still be holding the models lock. It is asked to stop above,
+    // but a session that is still winding down is a reason to say so, not to wait forever.
+    if let Some(message) = session_busy_error(&state) {
+        return Err(message);
+    }
     *held(&state.health) = SessionHealth::default();
     // A new session, a new set of labelled windows: ids from the previous one must not
     // still resolve, or a stale click would name the wrong stretch of audio.
@@ -515,7 +653,7 @@ async fn start_stream(
         // this returns, so the session's first window is not queued behind a
         // backend that is still settling on the GPU.
         tauri::async_runtime::spawn_blocking(move || {
-            models.lock().unwrap().load_for(backend, &asr_path, translation_path.as_deref())
+            lock_models_wait(models.as_ref()).load_for(backend, &asr_path, translation_path.as_deref())
         })
         .await
         .map_err(|e| e.to_string())??;
@@ -661,11 +799,34 @@ async fn start_stream(
     #[cfg(any(target_os = "macos", windows))]
     if settings.mode == ExecutionMode::Local {
         let models = state.local_models.clone();
+        let session_active = state.session_active.clone();
         let app2 = app.clone();
         let stop2 = stop.clone();
         tauri::async_runtime::spawn_blocking(move || {
+            // The flag goes up before the lock is taken and comes down after it is released:
+            // declared first, so it is dropped last. A session that cannot get the lock
+            // within five seconds is not going to get it: say so and end instead of hanging.
+            let _flag = SessionFlag(session_active.clone());
+            session_active.store(true, Ordering::SeqCst);
+            let models_guard = match lock_models(models.as_ref(), Duration::from_secs(5)) {
+                Ok(guard) => guard,
+                Err(message) => {
+                    realtime::note(&app, "error", message);
+                    realtime::emit(
+                        &app,
+                        realtime::Event {
+                            kind: "status",
+                            text: "closed".into(),
+                            done: true,
+                            ..Default::default()
+                        },
+                    );
+                    finish_session(&app2, &stop2);
+                    return;
+                }
+            };
             let result = {
-                let mut models = models.lock().unwrap();
+                let mut models = models_guard;
                 match models.models_mut() {
                     Ok(models) => local::LocalSession::run(
                         &app,
