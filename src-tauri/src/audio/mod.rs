@@ -119,6 +119,12 @@ pub fn list_devices() -> Vec<DeviceInfo> {
     out
 }
 
+/// How long to wait before each reconnect attempt, after a capture device disappears. Both
+/// capture paths share this table so a device that vanishes is retried the same way on either.
+pub(crate) fn reconnect_delays() -> [Duration; 3] {
+    [Duration::from_millis(300), Duration::from_secs(1), Duration::from_secs(2)]
+}
+
 /// Best guess for the initial UI selection: default mic, else default output (loopback).
 pub fn default_device_id(loopback: bool) -> Option<String> {
     #[cfg(target_os = "android")]
